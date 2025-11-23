@@ -1,7 +1,7 @@
 dependencies:
   ../tqtc-qtbase:
-    ref: 33d81cea9345e53bcb45a54a3000ad9aed1d8e83
+    ref: 3e8c1f2e456cef9e4a9f711e96caa11b2cd430b6
     required: true
   ../tqtc-qtwebsockets:
-    ref: 63848ac17927894278ae72e85be58b754f62311b
+    ref: 4614758e339ac4a56b6dee892ea84f3baaebffae
     required: false
