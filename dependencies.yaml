@@ -3,5 +3,5 @@ dependencies:
     ref: 3e8c1f2e456cef9e4a9f711e96caa11b2cd430b6
     required: true
   ../tqtc-qtwebsockets:
-    ref: 4614758e339ac4a56b6dee892ea84f3baaebffae
+    ref: 73a753788c3485acda49bc7fd3c3ca5322c18574
     required: false
