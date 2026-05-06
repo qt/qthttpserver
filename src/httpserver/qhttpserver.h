@@ -11,6 +11,7 @@
 #include <QtHttpServer/qhttpserverrouterrule.h>
 #include <QtHttpServer/qhttpserverresponse.h>
 #include <QtHttpServer/qhttpserverrouterviewtraits.h>
+#include <QtHttpServer/qhttpserverrequestbodystream.h>
 
 #if QT_CONFIG(future)
 #  include <QtCore/qfuture.h>
@@ -27,6 +28,7 @@ class QHttpServerPrivate;
 class Q_HTTPSERVER_EXPORT QHttpServer final : public QAbstractHttpServer
 {
     Q_OBJECT
+    friend class QHttpServerHttp1ProtocolHandler;
     Q_DECLARE_PRIVATE(QHttpServer)
 
     template <typename...>
@@ -180,7 +182,10 @@ private:
         auto routerHandler = createRouteHandler<ViewHandler, ViewTraits>(context,
                                                                          std::forward<ViewHandler>(viewHandler));
         auto rule = std::make_unique<Rule>(pathPattern, context, std::move(routerHandler));
-        return reinterpret_cast<Rule*>(router()->addRule<ViewHandler, ViewTraits>(std::move(rule)));
+        if constexpr (ViewTraits::Arguments::HasBodyStream)
+            rule->setStreaming(true);
+        return reinterpret_cast<Rule *>(
+                router()->addRule<ViewHandler, ViewTraits>(std::move(rule)));
     }
 
     template<typename Rule, typename ViewHandler, typename ViewTraits>
@@ -191,6 +196,8 @@ private:
         auto routerHandler = createRouteHandler<ViewHandler, ViewTraits>(context,
                                                                          std::forward<ViewHandler>(viewHandler));
         auto rule = std::make_unique<Rule>(pathPattern, method, context, std::move(routerHandler));
+        if constexpr (ViewTraits::Arguments::HasBodyStream)
+            rule->setStreaming(true);
         return reinterpret_cast<Rule*>(router()->addRule<ViewHandler, ViewTraits>(std::move(rule)));
     }
 
@@ -207,6 +214,9 @@ private:
             sendResponse(std::move(response), request, std::move(responder));
         } else if constexpr (ViewTraits::Arguments::SpecialsCount == 1) {
             // One special
+            static_assert(!ViewTraits::Arguments::HasBodyStream,
+                          "Body stream is only valid with a streaming handler "
+                          "(request, body stream, responder)");
             static_assert(ViewTraits::Arguments::Last::IsSpecial::Value,
                           "Request or responder must be the last argument");
             if constexpr (ViewTraits::Arguments::Last::IsRequest::Value) {
@@ -226,6 +236,9 @@ private:
             }
         } else if constexpr (ViewTraits::Arguments::SpecialsCount == 2) {
             // Both specials: A request and a responder
+            static_assert(!ViewTraits::Arguments::HasBodyStream,
+                          "Body stream is only valid with a streaming handler "
+                          "(request, body stream, responder)");
             static_assert(ViewTraits::Arguments::Last::IsSpecial::Value
                                   && ViewTraits::Arguments::SecondLast::IsSpecial::Value,
                           "The two specials must be the two last arguments");
@@ -251,8 +264,23 @@ private:
                 else
                     boundViewHandler(responder, request);
             }
+        } else if constexpr (ViewTraits::Arguments::SpecialsCount == 3) {
+            constexpr bool responderOk = ViewTraits::Arguments::Last::IsResponderRvalue::Value;
+            constexpr bool bodystreamOk = ViewTraits::Arguments::SecondLast::IsBodyStream::Value;
+            constexpr bool requestOk = ViewTraits::Arguments::ThirdLast::IsRequest::Value;
+            static_assert(responderOk && bodystreamOk && requestOk,
+                          "Streaming handlers must have their last three parameters, in "
+                          "this exact order, as (..., request, body stream, responder)");
+
+            auto bodyStream = request.sharedBodyStream();
+            if (!bodyStream) {
+                responder.write(QHttpServerResponder::StatusCode::InternalServerError);
+                return;
+            }
+
+            boundViewHandler(request, bodyStream, std::move(responder));
         } else {
-            static_assert(dependent_false_v<ViewTraits>, "Handlers will accept up to two specials");
+            static_assert(dependent_false_v<ViewTraits>, "Handlers will accept up to 3 specials");
         }
 #else // QT_CONFIG(future)
         constexpr bool returnsVoidOrFutureVoid =
@@ -266,6 +294,9 @@ private:
             sendResponse(std::move(response), request, std::move(responder));
         } else if constexpr (ViewTraits::Arguments::SpecialsCount == 1) {
             // One special
+            static_assert(!ViewTraits::Arguments::HasBodyStream,
+                          "Body stream is only valid with a streaming handler "
+                          "(request, body stream, responder)");
             static_assert(ViewTraits::Arguments::Last::IsSpecial::Value,
                           "Request or responder must be the last argument");
             if constexpr (ViewTraits::Arguments::Last::IsRequest::Value) {
@@ -293,6 +324,9 @@ private:
             }
         } else if constexpr (ViewTraits::Arguments::SpecialsCount == 2) {
             // Both specials: A request and a responder
+            static_assert(!ViewTraits::Arguments::HasBodyStream,
+                          "Body stream is only valid with a streaming handler "
+                          "(request, body stream, responder)");
             static_assert(ViewTraits::Arguments::Last::IsSpecial::Value
                                   && ViewTraits::Arguments::SecondLast::IsSpecial::Value,
                           "The two specials must be the two last arguments");
@@ -337,8 +371,23 @@ private:
                     boundViewHandler(responder, request);
                 }
             }
+        } else if constexpr (ViewTraits::Arguments::SpecialsCount == 3) {
+            constexpr bool responderOk = ViewTraits::Arguments::Last::IsResponderRvalue::Value;
+            constexpr bool bodystreamOk = ViewTraits::Arguments::SecondLast::IsBodyStream::Value;
+            constexpr bool requestOk = ViewTraits::Arguments::ThirdLast::IsRequest::Value;
+            static_assert(responderOk && bodystreamOk && requestOk,
+                          "Streaming handlers must have their last three parameters, in "
+                          "this exact order, as (..., request, body stream, responder)");
+
+            auto bodyStream = request.sharedBodyStream();
+            if (!bodyStream) {
+                responder.write(QHttpServerResponder::StatusCode::InternalServerError);
+                return;
+            }
+
+            boundViewHandler(request, bodyStream, std::move(responder));
         } else {
-            static_assert(dependent_false_v<ViewTraits>, "Handlers will accept up to two specials");
+            static_assert(dependent_false_v<ViewTraits>, "Handlers will accept up to 3 specials");
         }
 #endif
     }

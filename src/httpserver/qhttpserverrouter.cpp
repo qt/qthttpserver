@@ -281,6 +281,31 @@ bool QHttpServerRouter::handleRequest(const QHttpServerRequest &request,
     return false;
 }
 
+/*!
+    Returns \c true if a streaming route registered with
+    \l QHttpServer::route() matches \a request.
+
+    This function does not invoke the handler. It is used internally to
+    decide whether the request body should be processed incrementally.
+
+    \since 6.14
+*/
+bool QHttpServerRouter::isStreamingRoute(const QHttpServerRequest &request) const
+{
+    Q_D(const QHttpServerRouter);
+    for (const auto &rule : d->rules) {
+        if (!rule->contextObject())
+            continue;
+        if (!d->verifyThreadAffinity(rule->contextObject()))
+            continue;
+
+        QRegularExpressionMatch match;
+        if (rule->matches(request, &match))
+            return rule->isStreaming();
+    }
+    return false;
+}
+
 bool QHttpServerRouterPrivate::verifyThreadAffinity(const QObject *contextObject) const
 {
     if (contextObject && (contextObject->thread() != server->thread())) {

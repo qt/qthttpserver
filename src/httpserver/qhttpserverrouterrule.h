@@ -98,6 +98,9 @@ public:
 
     const QObject *contextObject() const;
 
+    bool isStreaming() const;
+    void setStreaming(bool streaming);
+
     virtual ~QHttpServerRouterRule();
 
 protected:

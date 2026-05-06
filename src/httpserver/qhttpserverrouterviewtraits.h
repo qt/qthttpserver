@@ -8,9 +8,15 @@
 
 #include <QtHttpServer/qhttpserverviewtraits_impl.h>
 
+#include <QtCore/qglobal.h>
+
+#include <memory>
+#include <type_traits>
+
 QT_BEGIN_NAMESPACE
 
 class QHttpServerRequest;
+class QHttpServerRequestBodyStream;
 class QHttpServerResponder;
 
 namespace QtPrivate {
@@ -37,7 +43,20 @@ struct RouterViewTraitsHelper : ViewTraits<ViewHandler, DisableStaticAssert> {
                       "QHttpServerResponder can only be passed as a reference or Rvalue "
                       "reference");
 
-        using IsSpecial = CheckAny<IsRequest, IsResponder>;
+        using IsBodyStreamSharedPtr =
+                typename VTraits::template Special<
+                        I, std::shared_ptr<QHttpServerRequestBodyStream>>;
+        using IsBodyStreamConstRef =
+                typename VTraits::template Special<
+                        I, const std::shared_ptr<QHttpServerRequestBodyStream> &>;
+        using IsBodyStream = CheckAny<IsBodyStreamSharedPtr, IsBodyStreamConstRef>;
+        static_assert(IsBodyStream::StaticAssert,
+                      "ViewHandler arguments error: "
+                      "QHttpServerRequestBodyStream can only be passed as "
+                      "std::shared_ptr<QHttpServerRequestBodyStream> or as a "
+                      "const reference to one");
+
+        using IsSpecial = CheckAny<IsRequest, IsResponder, IsBodyStream>;
 
         struct IsSimple {
             static constexpr bool TypeMatched = !IsSpecial::TypeMatched &&
@@ -86,6 +105,9 @@ struct RouterViewTraitsHelper : ViewTraits<ViewHandler, DisableStaticAssert> {
 
             static constexpr std::size_t SpecialsCount = Count - CapturableCount;
 
+            static constexpr bool HasBodyStream =
+                    (false || ... || Arg<I>::IsBodyStream::Value);
+
             static constexpr bool Value = (Arg<I>::Value && ...);
             static constexpr bool StaticAssert = (Arg<I>::StaticAssert && ...);
 
@@ -97,6 +119,7 @@ struct RouterViewTraitsHelper : ViewTraits<ViewHandler, DisableStaticAssert> {
 
             using Last = Arg<FunctionTraits::ArgumentIndexMax>;
             using SecondLast = Arg<FunctionTraits::ArgumentIndexMax - 1>;
+            using ThirdLast = Arg<FunctionTraits::ArgumentIndexMax - 2>;
         };
 
         template<size_t ... I>

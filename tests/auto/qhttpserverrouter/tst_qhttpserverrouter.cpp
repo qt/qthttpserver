@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: LicenseRef-Qt-Commercial OR GPL-3.0-only
 
 #include <QtHttpServer/qhttpserverresponder.h>
+#include <QtHttpServer/qhttpserverrequestbodystream.h>
 #include <QtHttpServer/qabstracthttpserver.h>
 #include <QtHttpServer/qhttpserverrouter.h>
 #include <QtHttpServer/qhttpserverrouterrule.h>
@@ -21,14 +22,18 @@ struct HttpServer : QAbstractHttpServer {
     HttpServer() : router(this) {};
 
     template<typename ViewHandler>
-    void route(const char *path, const QHttpServerRequest::Methods methods, ViewHandler &&viewHandler)
+    void route(const char *path,
+               const QHttpServerRequest::Methods methods,
+               ViewHandler &&viewHandler)
     {
         auto rule = std::make_unique<QHttpServerRouterRule>(
                 path, methods, this,
                 [this, viewHandler = std::forward<ViewHandler>(viewHandler)](
                         const QRegularExpressionMatch &match, const QHttpServerRequest &,
                         QHttpServerResponder &responder) mutable {
-                    auto boundViewHandler = QHttpServerRouterRule::bindCaptured(this, viewHandler, match);
+                    auto boundViewHandler =
+                            QHttpServerRouterRule::bindCaptured(this, viewHandler,
+                                                                match);
                     boundViewHandler(responder);
                 });
 
@@ -68,6 +73,9 @@ private slots:
     void viewHandlerRequest();
     void viewHandlerLastTwoSpecials();
     void viewHandlerLastTwoSpecialsValueRValueRef();
+    void viewHandlerStreamingSpecials();
+    void viewHandlerStreamingSpecialsValueRValueRef();
+    void viewHandlerStreamingSpecialsConstRef();
 
 private:
     HttpServer httpserver;
@@ -233,7 +241,8 @@ void tst_QHttpServerRouter::viewHandlerMemberFunction()
     static_assert(std::is_same<ViewTraitsNoArg::BindableType, std::function<void()>>::value,
                   "viewClassNoArg::BindableType");
 
-    using ViewTraitsOneArg = QHttpServerRouterViewTraits<decltype(&ViewClass::viewClassOneArg), true>;
+    using ViewTraitsOneArg =
+            QHttpServerRouterViewTraits<decltype(&ViewClass::viewClassOneArg), true>;
     using ArgsOneArg = typename ViewTraitsOneArg::Arguments;
 
     static_assert(ArgsOneArg::Count == 1,
@@ -258,11 +267,13 @@ void tst_QHttpServerRouter::viewHandlerMemberFunction()
     static_assert(ArgsOneArg::Value, "viewOneArg: Args::Value");
     static_assert(ArgsOneArg::StaticAssert, "viewOneArg: Args::StaticAssert");
 
-    using ViewTraitsReturnString = QHttpServerRouterViewTraits<decltype(&ViewClass::viewClassReturnString), true>;
+    using ViewTraitsReturnString =
+            QHttpServerRouterViewTraits<decltype(&ViewClass::viewClassReturnString), true>;
 
     static_assert(std::is_same<ViewTraitsReturnString::ReturnType, QString>::value,
                   "ArgsReturnString: std::is_same<ViewTraitsReturnString::ReturnType, QString>");
-    static_assert(std::is_same<ViewTraitsReturnString::BindableType, std::function<QString()>>::value,
+    static_assert(std::is_same<ViewTraitsReturnString::BindableType,
+                               std::function<QString()>>::value,
                   "viewClassNoArg::BindableType");
 
 }
@@ -608,6 +619,101 @@ void tst_QHttpServerRouter::viewHandlerLastTwoSpecialsValueRValueRef()
     static_assert(Args::Value, "viewTwoSpecialArgs: Args::Value");
     // StaticAssert is disabled in tests
     static_assert(Args::StaticAssert, "viewTwoSpecialArgs: Args::StaticAssert");
+}
+
+void tst_QHttpServerRouter::viewHandlerStreamingSpecials()
+{
+    auto view = [] (const QHttpServerRequest &,
+                    std::shared_ptr<QHttpServerRequestBodyStream>,
+                    QHttpServerResponder &) {
+    };
+
+    using ViewTraits = QHttpServerRouterViewTraits<decltype(view), true>;
+    using Args = typename ViewTraits::Arguments;
+
+    static_assert(Args::Count == 3,
+                  "viewStreamingSpecialArgs: Args::Count == 3");
+    static_assert(Args::CapturableCount == 0,
+                  "viewStreamingSpecialArgs: Args::CapturableCount == 0");
+    static_assert(Args::SpecialsCount == 3,
+                  "viewStreamingSpecialArgs: Args::SpecialsCount == 3");
+
+    using Arg1 = typename Args::template Arg<1>;
+    static_assert(Arg1::IsBodyStream::Value,
+                  "viewStreamingSpecialArgs: Args::Arg1::IsBodyStream::Value");
+    static_assert(Arg1::IsSpecial::Value,
+                  "viewStreamingSpecialArgs: Args::Arg1::IsSpecial::Value");
+    static_assert(Arg1::IsSimple::Value == 0,
+                  "viewStreamingSpecialArgs: Args::Arg1::IsSimple::Value == 0");
+    static_assert(std::is_same<Arg1::Type,
+                  std::shared_ptr<QHttpServerRequestBodyStream>>::value,
+                  "viewStreamingSpecialArgs: Arg1 type");
+
+    static_assert(Args::ThirdLast::IsRequest::Value,
+                  "viewStreamingSpecialArgs: Args::ThirdLast::IsRequest::Value");
+    static_assert(Args::SecondLast::IsBodyStream::Value,
+                  "viewStreamingSpecialArgs: Args::SecondLast::IsBodyStream::Value");
+    static_assert(Args::Last::IsResponder::Value,
+                  "viewStreamingSpecialArgs: Args::Last::IsResponder::Value");
+    static_assert(Args::Value, "viewStreamingSpecialArgs: Args::Value");
+    static_assert(Args::StaticAssert,
+                  "viewStreamingSpecialArgs: Args::StaticAssert");
+}
+
+void tst_QHttpServerRouter::viewHandlerStreamingSpecialsValueRValueRef()
+{
+    auto view = [] (QHttpServerRequest,
+                    std::shared_ptr<QHttpServerRequestBodyStream>,
+                    QHttpServerResponder &&) {
+    };
+
+    using ViewTraits = QHttpServerRouterViewTraits<decltype(view), true>;
+    using Args = typename ViewTraits::Arguments;
+
+    static_assert(Args::Count == 3,
+                  "viewStreamingSpecialValueArgs: Args::Count == 3");
+    static_assert(Args::CapturableCount == 0,
+                  "viewStreamingSpecialValueArgs: Args::CapturableCount == 0");
+    static_assert(Args::SpecialsCount == 3,
+                  "viewStreamingSpecialValueArgs: Args::SpecialsCount == 3");
+    static_assert(Args::ThirdLast::IsRequestValue::Value,
+                  "viewStreamingSpecialValueArgs: Args::ThirdLast::IsRequestValue::Value");
+    static_assert(Args::SecondLast::IsBodyStream::Value,
+                  "viewStreamingSpecialValueArgs: Args::SecondLast::IsBodyStream::Value");
+    static_assert(Args::Last::IsResponderRvalue::Value,
+                  "viewStreamingSpecialValueArgs: Args::Last::IsResponderRvalue::Value");
+    static_assert(Args::Value, "viewStreamingSpecialValueArgs: Args::Value");
+    static_assert(Args::StaticAssert,
+                  "viewStreamingSpecialValueArgs: Args::StaticAssert");
+}
+
+void tst_QHttpServerRouter::viewHandlerStreamingSpecialsConstRef()
+{
+    auto view = [] (QHttpServerRequest,
+                    const std::shared_ptr<QHttpServerRequestBodyStream> &,
+                    QHttpServerResponder &&) {
+    };
+
+    using ViewTraits = QHttpServerRouterViewTraits<decltype(view), true>;
+    using Args = typename ViewTraits::Arguments;
+
+    static_assert(Args::Count == 3,
+                  "viewStreamingSpecialConstRefArgs: Args::Count == 3");
+    static_assert(Args::CapturableCount == 0,
+                  "viewStreamingSpecialConstRefArgs: Args::CapturableCount == 0");
+    static_assert(Args::SpecialsCount == 3,
+                  "viewStreamingSpecialConstRefArgs: Args::SpecialsCount == 3");
+    static_assert(Args::ThirdLast::IsRequestValue::Value,
+                  "viewStreamingSpecialConstRefArgs: Args::ThirdLast::IsRequestValue::Value");
+    static_assert(Args::SecondLast::IsBodyStream::Value,
+                  "viewStreamingSpecialConstRefArgs: Args::SecondLast::IsBodyStream::Value");
+    static_assert(Args::Last::IsResponderRvalue::Value,
+                  "viewStreamingSpecialConstRefArgs: Args::Last::IsResponderRvalue::Value");
+    static_assert(Args::HasBodyStream,
+                  "viewStreamingSpecialConstRefArgs: Args::HasBodyStream");
+    static_assert(Args::Value, "viewStreamingSpecialConstRefArgs: Args::Value");
+    static_assert(Args::StaticAssert,
+                  "viewStreamingSpecialConstRefArgs: Args::StaticAssert");
 }
 
 

@@ -3,10 +3,14 @@
 // Qt-Security score:significant reason:default
 
 #include "qhttpserverhttp2protocolhandler_p.h"
+#include "qhttpserverparser_p.h"
 
+#include <QtCore/qlist.h>
 #include <QtCore/qloggingcategory.h>
 #include <QtHttpServer/qabstracthttpserver.h>
+#include <QtHttpServer/qhttpserver.h>
 #include <QtHttpServer/qhttpserverresponse.h>
+#include <QtHttpServer/qhttpserverrequestbodystream.h>
 #include <QtNetwork/private/qhttp2connection_p.h>
 #include <QtNetwork/qtcpsocket.h>
 
@@ -14,7 +18,11 @@
 #include <private/qhttpserverliterals_p.h>
 #include <private/qhttpserverresponder_p.h>
 
+#include <utility>
+
 QT_BEGIN_NAMESPACE
+
+using namespace Qt::StringLiterals;
 
 Q_STATIC_LOGGING_CATEGORY(lcHttpServerHttp2Handler, "qt.httpserver.http2handler")
 
@@ -92,6 +100,10 @@ void QHttpServerHttp2ProtocolHandler::startHandlingRequest()
 
 void QHttpServerHttp2ProtocolHandler::socketDisconnected()
 {
+    for (auto it = m_bodyStreams.begin(), end = m_bodyStreams.end(); it != end; ++it)
+        it.value()->emitErrorOccurred(u"Connection closed before body was fully received"_s);
+    m_bodyStreams.clear();
+
     if (m_responderCounter == 0)
         deleteLater();
 }
@@ -272,14 +284,12 @@ void QHttpServerHttp2ProtocolHandler::onStreamCreated(QHttp2Stream *stream)
 
                    connect(stream, &QHttp2Stream::headersReceived, this,
                            [this, id](const HPack::HttpHeader &headers, bool endStream) {
-                               Q_UNUSED(endStream);
-                               onHeadersReceived(id, headers);
+                               onHeadersReceived(id, headers, endStream);
                            }),
 
                    connect(stream, &QHttp2Stream::dataReceived, this,
                            [this, id](const QByteArray &data, bool endStream) {
-                               Q_UNUSED(endStream);
-                               onDataReceived(id, data.size());
+                               onDataReceived(id, data, endStream);
                            }),
     };
 
@@ -293,6 +303,10 @@ void QHttpServerHttp2ProtocolHandler::onStreamHalfClosed(quint32 streamId)
     if (!stream)
         return;
 
+    auto &metaData = m_streamData[streamId];
+    if (metaData.claimed)
+        return;
+
     auto requestReceived = parser.parse(stream);
     if (!requestReceived) {
         // The request is malformed (e.g. an invalid Content-Length). Reset the
@@ -301,6 +315,8 @@ void QHttpServerHttp2ProtocolHandler::onStreamHalfClosed(quint32 streamId)
         stream->sendRST_STREAM(Http2::PROTOCOL_ERROR);
         return;
     }
+
+    metaData.claimed = true;
 
 #if QT_CONFIG(ssl)
     auto request = QHttpServerRequest::create(parser, sslConfiguration);
@@ -348,6 +364,9 @@ void QHttpServerHttp2ProtocolHandler::onStreamClosed(quint32 streamId)
         disconnect(c);
 
     m_streamQueue.remove(streamId);
+    auto bodyStream = m_bodyStreams.take(streamId);
+    if (bodyStream)
+        bodyStream->emitErrorOccurred(u"Stream closed before body was fully received"_s);
     auto responder = m_responders.take(streamId);
     if (responder)
         responder->cancel();
@@ -355,7 +374,8 @@ void QHttpServerHttp2ProtocolHandler::onStreamClosed(quint32 streamId)
 }
 
 void QHttpServerHttp2ProtocolHandler::onHeadersReceived(quint32 streamId,
-                                                        const HPack::HttpHeader &headers)
+                                                        const HPack::HttpHeader &headers,
+                                                        bool endStream)
 {
     auto stream = m_connection->getStream(streamId);
     Q_ASSERT(stream);
@@ -371,6 +391,10 @@ void QHttpServerHttp2ProtocolHandler::onHeadersReceived(quint32 streamId,
         }
         return;
     }
+
+    const bool isInitialHeaders = !metaData.initialHeadersProcessed;
+    if (isInitialHeaders)
+        metaData.initialHeadersProcessed = true;
 
     metaData.numberOfHeaders += headers.size();
     if (!m_filter->isNumberOfHeaderFieldsAllowed(metaData.numberOfHeaders)) {
@@ -416,15 +440,23 @@ void QHttpServerHttp2ProtocolHandler::onHeadersReceived(quint32 streamId,
         qCDebug(lcHttpServerHttp2Handler) << "Total header size too large, currently at"
                                           << metaData.headersSize << "bytes, for stream" << streamId
                                           << "from client" << parser.getClientIpAddressAndPort();
+        return;
     }
+
+    if (isInitialHeaders)
+        handleStreamingRequest(streamId, stream, endStream);
 }
 
-void QHttpServerHttp2ProtocolHandler::onDataReceived(quint32 streamId, qsizetype size)
+void QHttpServerHttp2ProtocolHandler::onDataReceived(quint32 streamId,
+                                                     const QByteArray &data,
+                                                     bool endStream)
 {
     auto stream = m_connection->getStream(streamId);
     Q_ASSERT(stream);
     if (!stream)
         return;
+
+    const qsizetype size = data.size();
 
     auto &metaData = m_streamData[streamId];
     if (metaData.done) {
@@ -442,18 +474,131 @@ void QHttpServerHttp2ProtocolHandler::onDataReceived(quint32 streamId, qsizetype
         write(QHttpServerResponder::StatusCode::PayloadTooLarge, streamId);
         metaData.done = true;
         stream->clearDownloadBuffer();
+        if (auto bodyStream = m_bodyStreams.take(streamId))
+            bodyStream->emitErrorOccurred(QStringLiteral("Request body too large"));
         qCDebug(lcHttpServerHttp2Handler)
                 << "Body too large, currently at" << metaData.dataSize << "bytes, for stream"
                 << streamId << "from client" << parser.getClientIpAddressAndPort();
+        return;
     }
+
+    if (metaData.streamingMode) {
+        // The peer is still sending on this stream
+        metaData.lastActivity.restart();
+
+        if (auto bodyStream = m_bodyStreams.value(streamId)) {
+            if (size) {
+                bodyStream->addBytesReceived(size);
+                bodyStream->emitDataReceived(data);
+            }
+
+            if (endStream)
+                finishStreamingRequest(streamId);
+        }
+
+        stream->clearDownloadBuffer();
+    }
+}
+
+void QHttpServerHttp2ProtocolHandler::handleStreamingRequest(quint32 streamId,
+                                                             QHttp2Stream *stream,
+                                                             bool endStream)
+{
+    auto &metaData = m_streamData[streamId];
+    if (metaData.claimed || metaData.done)
+        return;
+
+    if (!parser.parse(stream)) {
+        // The request is malformed: reset the stream with PROTOCOL_ERROR
+        // (RFC 9113 8.1.1), as onStreamHalfClosed() does.
+        stream->sendRST_STREAM(Http2::PROTOCOL_ERROR);
+        return;
+    }
+
+#if QT_CONFIG(ssl)
+    auto request = QHttpServerRequest::create(parser, sslConfiguration);
+#else
+    auto request = QHttpServerRequest::create(parser);
+#endif
+
+    if (!m_server->isStreamingRoute(request))
+        return;
+
+    metaData.claimed = true;
+    metaData.streamingMode = true;
+    metaData.lastActivity.start();
+
+    if (!m_filter->isRequestAllowed(m_tcpSocket->peerAddress())) {
+        write(QHttpServerResponder::StatusCode::Forbidden, streamId);
+        metaData.done = true;
+        metaData.streamingMode = false;
+        return;
+    }
+
+    if (!m_filter->isRequestWithinRate(m_tcpSocket->peerAddress())) {
+        write(QHttpServerResponder::StatusCode::TooManyRequests, streamId);
+        metaData.done = true;
+        metaData.streamingMode = false;
+        return;
+    }
+
+    auto bodyStream = std::make_shared<QHttpServerRequestBodyStream>();
+    bodyStream->setTotalBytes(parser.bodyLength);
+    request.d->bodyStream = bodyStream.get();
+    request.d->sharedBodyStream = bodyStream;
+    m_bodyStreams.insert(streamId, bodyStream);
+
+    qCDebug(lcHttpServerHttp2Handler) << "Streaming request:" << request;
+
+    QHttpServerResponder responder(this);
+    responder.d_ptr->m_streamId = streamId;
+    connectResponder(responder.d_ptr);
+    m_responders.insert(streamId, responder.d_ptr);
+
+    if (!m_server->handleRequest(request, responder))
+        m_server->missingHandler(request, responder);
+
+    if (endStream)
+        finishStreamingRequest(streamId);
+}
+
+void QHttpServerHttp2ProtocolHandler::finishStreamingRequest(quint32 streamId)
+{
+    auto bodyStream = m_bodyStreams.take(streamId);
+    if (!bodyStream)
+        return;
+
+    auto &metaData = m_streamData[streamId];
+    metaData.streamingMode = false;
+    bodyStream->emitFinished();
 }
 
 void QHttpServerHttp2ProtocolHandler::checkKeepAliveTimeout()
 {
+    // Like a partially received HTTP/1.1 body, a streaming request body has
+    // to keep arriving: a stream on which the peer stopped sending it for
+    // longer than the keep-alive timeout is reset, which onStreamClosed()
+    // reports via QHttpServerRequestBodyStream::errorOccurred. The other
+    // streams on the connection are not affected.
+    const auto timeout = m_server->configuration().keepAliveTimeout();
+
+    // Collect the streams first and reset them afterwards: sendRST_STREAM()
+    // emits stateChanged(), so slots may modify m_streamData while it runs.
+    QList<quint32> stalledStreams;
+    for (auto it = m_streamData.cbegin(), end = m_streamData.cend(); it != end; ++it) {
+        if (it->streamingMode && it->lastActivity.durationElapsed() > timeout)
+            stalledStreams.append(it.key());
+    }
+
+    for (const quint32 streamId : std::as_const(stalledStreams)) {
+        if (auto stream = m_connection->getStream(streamId))
+            stream->sendRST_STREAM(Http2::CANCEL);
+    }
+
     if (m_streamQueue.size() > 0 || m_responderCounter > 0)
         return;
 
-    if (lastActiveTimer.durationElapsed() > m_server->configuration().keepAliveTimeout()) {
+    if (lastActiveTimer.durationElapsed() > timeout) {
         m_connection->close();
         m_tcpSocket->abort();
     }

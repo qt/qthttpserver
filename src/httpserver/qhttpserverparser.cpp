@@ -18,9 +18,23 @@ Q_STATIC_LOGGING_CATEGORY(lcHttpServerParser, "qt.httpserver.parser")
 
 using namespace Qt::StringLiterals;
 
-namespace {
+/*!
+    \internal
 
-QHttpServerRequest::Method parseRequestMethod(QByteArrayView str)
+    Sets the \a callback that is invoked for each chunk of request body data
+    read from the socket.  Setting a callback enables streaming mode: body
+    chunks are delivered to the callback instead of being buffered in
+    \l bodyBuffer. Passing a null callback disables streaming mode.
+
+    \sa clear()
+*/
+void QHttpServerParser::setBodyChunkCallback(BodyChunkCallback callback)
+{
+    m_bodyChunkCallback = std::move(callback);
+    m_streamingMode = static_cast<bool>(m_bodyChunkCallback);
+}
+
+QHttpServerRequest::Method QHttpServerParser::parseRequestMethod(QByteArrayView str)
 {
     if (str == "GET")
         return QHttpServerRequest::Method::Get;
@@ -43,6 +57,8 @@ QHttpServerRequest::Method parseRequestMethod(QByteArrayView str)
     else
         return QHttpServerRequest::Method::Unknown;
 }
+
+namespace {
 
 const char* getErrorString(QHttpServerResponder::StatusCode code)
 {
@@ -99,7 +115,7 @@ bool QHttpServerParser::parseRequestLine(QByteArrayView line)
     majorVersion = protocol[5] - '0';
     minorVersion = protocol[7] - '0';
 
-    method = parseRequestMethod(requestMethod);
+    method = QHttpServerParser::parseRequestMethod(requestMethod);
     url = QUrl::fromEncoded(requestUrl.toByteArray());
     return true;
 }
@@ -461,7 +477,7 @@ bool QHttpServerParser::parse(QIODevice *socket)
             else
                 read = readBodyFast(socket);
 
-            if (state == State::AllDone) {
+            if (state == State::AllDone && !m_streamingMode) {
                 body = bodyBuffer.readAll();
                 bodyBuffer.clear();
             }
@@ -484,7 +500,7 @@ bool QHttpServerParser::parse(QHttp2Stream *socket)
 
     for (const auto &pair : socket->receivedHeaders()) {
         if (pair.name == ":method") {
-            method = parseRequestMethod(pair.value);
+            method = QHttpServerParser::parseRequestMethod(pair.value);
         } else if (pair.name == ":scheme") {
             url.setScheme(QLatin1StringView(pair.value));
         } else if (pair.name == ":authority") {
@@ -542,6 +558,9 @@ void QHttpServerParser::clear()
     method = QHttpServerRequest::Method::Unknown;
     headers.clear();
     body.clear();
+
+    m_streamingMode = false;
+    m_bodyChunkCallback = nullptr;
 }
 
 // The body reading functions were mostly copied from QHttpNetworkReplyPrivate
@@ -567,7 +586,11 @@ qsizetype QHttpServerParser::readBodyFast(QIODevice *socket)
     }
     bd.resize(haveRead);
 
-    bodyBuffer.append(bd);
+    if (m_streamingMode && m_bodyChunkCallback) {
+        m_bodyChunkCallback(bd);
+    } else {
+        bodyBuffer.append(bd);
+    }
 
     contentRead += haveRead;
 
@@ -599,7 +622,11 @@ qsizetype QHttpServerParser::readRequestBodyRaw(QIODevice *socket, qsizetype siz
         }
 
         byteData.resize(haveRead);
-        bodyBuffer.append(byteData);
+        if (m_streamingMode && m_bodyChunkCallback) {
+            m_bodyChunkCallback(byteData);
+        } else {
+            bodyBuffer.append(byteData);
+        }
         bytes += haveRead;
         size -= haveRead;
 

@@ -15,6 +15,8 @@
 #include <QtCore/private/qbytedata_p.h>
 #endif
 
+#include <functional>
+
 //
 //  W A R N I N G
 //  -------------
@@ -34,9 +36,13 @@ class QHttpServerParser
     friend class QHttpServerRequest;
 
 public:
+    using BodyChunkCallback = std::function<void(const QByteArray &)>;
+
     QHttpServerParser(const QHostAddress &remoteAddress, quint16 remotePort,
                       const QHostAddress &localAddress, quint16 localPort,
                       QHttpServerRequestFilter *filter);
+
+    void setBodyChunkCallback(BodyChunkCallback callback);
 
     quint16 port = 0;
 
@@ -97,6 +103,12 @@ public:
 
     QByteArray fragment;
     QByteDataBuffer bodyBuffer;
+
+    BodyChunkCallback m_bodyChunkCallback;
+    bool m_streamingMode = false;
+
+private:
+    static QHttpServerRequest::Method parseRequestMethod(QByteArrayView str);
 };
 
 QT_END_NAMESPACE

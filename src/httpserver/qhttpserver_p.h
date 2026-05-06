@@ -36,6 +36,8 @@ public:
     QHttpServerPrivate(QHttpServer *p);
 
     QHttpServerRouter router;
+
+    bool isStreamingRoute(const QHttpServerRequest &request) override;
     struct AfterRequestHandler
     {
         QPointer<const QObject> context;

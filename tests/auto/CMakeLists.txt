@@ -5,6 +5,7 @@
 
 add_subdirectory(cmake)
 add_subdirectory(qhttpserver)
+add_subdirectory(qhttpserverstreaming)
 if (QT_FEATURE_concurrent)
     add_subdirectory(qhttpservermultithreaded)
 endif()

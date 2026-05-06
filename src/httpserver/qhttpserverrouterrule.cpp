@@ -226,6 +226,32 @@ const QObject *QHttpServerRouterRule::contextObject() const
 }
 
 /*!
+    Returns true if this rule is a streaming route.
+*/
+bool QHttpServerRouterRule::isStreaming() const
+{
+    Q_D(const QHttpServerRouterRule);
+    return d->isStreaming;
+}
+
+/*!
+    Sets whether this rule is a streaming route.
+
+    When \a streaming is \c true, the protocol handler will invoke the
+    rule's handler before the full request body has been received, allowing
+    incremental body processing via \l QHttpServerRequestBodyStream.
+
+    The default is \c false.
+
+    \sa isStreaming()
+*/
+void QHttpServerRouterRule::setStreaming(bool streaming)
+{
+    Q_D(QHttpServerRouterRule);
+    d->isStreaming = streaming;
+}
+
+/*!
     Validates the Request Method. Returns \c true if the specified HTTP
     method is valid.
 */

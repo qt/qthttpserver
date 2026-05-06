@@ -5,7 +5,8 @@ path = ["tests/auto/qhttpserver/data/text.html",
         "tests/auto/qhttpserverresponse/data/*",
         "tests/auto/qhttpserverresponder/data/index.html",
         "tests/benchmarks/qhttpserver/transfer/data/*",
-        "tests/auto/qhttpserver/data/application.json"]
+        "tests/auto/qhttpserver/data/application.json",
+        "tests/auto/qhttpserverstreaming/certs/test-server.*"]
 precedence = "closest"
 SPDX-FileCopyrightText = "Copyright (C) The Qt Company Ltd."
 SPDX-License-Identifier = "LicenseRef-Qt-Commercial OR GPL-3.0-only"

@@ -7,7 +7,10 @@
 
 #include <QtHttpServer/qhttpserverrequest.h>
 
+#include <QtCore/qpointer.h>
 #include <QtNetwork/private/qhttpheaderparser_p.h>
+
+#include <memory>
 
 //
 //  W A R N I N G
@@ -22,6 +25,7 @@
 QT_BEGIN_NAMESPACE
 
 class QHttp2Stream;
+class QHttpServerRequestBodyStream;
 
 class QHttpServerRequestPrivate : public QSharedData
 {
@@ -54,6 +58,8 @@ public:
     QSslConfiguration sslConfiguration;
 #endif
     QByteArray body;
+    QPointer<QHttpServerRequestBodyStream> bodyStream;
+    std::weak_ptr<QHttpServerRequestBodyStream> sharedBodyStream;
 };
 
 QT_END_NAMESPACE

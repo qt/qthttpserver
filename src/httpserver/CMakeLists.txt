@@ -16,6 +16,7 @@ qt_internal_add_module(HttpServer
         qhttpserverliterals.cpp qhttpserverliterals_p.h
         qhttpserverparser.cpp qhttpserverparser_p.h
         qhttpserverrequest.cpp qhttpserverrequest.h qhttpserverrequest_p.h
+        qhttpserverrequestbodystream.cpp qhttpserverrequestbodystream.h qhttpserverrequestbodystream_p.h
         qhttpserverrequestfilter.cpp qhttpserverrequestfilter_p.h
         qhttpserverresponder.cpp qhttpserverresponder.h qhttpserverresponder_p.h
         qhttpserverresponse.cpp qhttpserverresponse.h qhttpserverresponse_p.h

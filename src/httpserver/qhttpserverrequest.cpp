@@ -6,6 +6,7 @@
 
 #include <QtHttpServer/private/qhttpserverparser_p.h>
 #include <QtHttpServer/qhttpserverrequest.h>
+#include <QtHttpServer/qhttpserverrequestbodystream.h>
 #include <QtNetwork/qhttpheaders.h>
 
 #include <QtCore/qdebug.h>
@@ -241,6 +242,43 @@ QHttpHeaders QHttpServerRequest::headers() &&
 QByteArray QHttpServerRequest::body() const
 {
     return d->body;
+}
+
+/*!
+    Returns \c true if this request is being handled in streaming mode.
+
+    In streaming mode, \l body() returns an empty QByteArray and the body
+    data is delivered incrementally via
+    \l QHttpServerRequestBodyStream signals to the streaming handler.
+
+    \sa QHttpServer::route()
+
+    \since 6.14
+*/
+bool QHttpServerRequest::isStreaming() const
+{
+    return d->bodyStream != nullptr;
+}
+
+/*!
+    \internal
+    Returns a shared pointer to the body stream, or an empty shared pointer
+    if the request is not a streaming request. The shared pointer refers to
+    the stream object owned by the protocol handler.
+
+    The internal \c sharedBodyStream is a \c std::weak_ptr. Calling \c lock()
+    atomically returns a \c std::shared_ptr that shares ownership of the
+    stream, keeping it alive until the caller is done with it. When that
+    \c shared_ptr is destroyed (goes out of scope), the reference count is
+    decremented automatically; no explicit release is needed. The stream
+    object is destroyed once the protocol handler releases its own
+    \c shared_ptr and all outstanding copies from \c lock() are gone.
+
+    \sa isStreaming()
+*/
+std::shared_ptr<QHttpServerRequestBodyStream> QHttpServerRequest::sharedBodyStream() const
+{
+    return d->sharedBodyStream.lock();
 }
 
 /*!

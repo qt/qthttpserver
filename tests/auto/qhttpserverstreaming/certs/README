@@ -1,0 +1,36 @@
+Test SSL Certificate and Private Key
+=====================================
+
+This directory contains the self-signed RSA certificate and private key used by
+tst_qhttpserverstreaming for HTTPS / HTTP-over-TLS (and HTTP/2) testing.
+
+Files
+-----
+  test-server.key   RSA 4096-bit private key (PEM, PKCS#1 "RSA PRIVATE KEY")
+  test-server.crt   Self-signed X.509 certificate (PEM)
+
+Certificate details
+-------------------
+  Subject/Issuer:  CN=qhttpsservertest.com, O=QtContributor,
+                   L=Grenoble, ST=France, C=FR
+  Key type:        RSA 4096-bit
+  Not before:      2022-02-07 14:31:45 UTC
+  Not after:       2268-07-07 14:31:45 UTC
+  Self-signed:     Yes (issuer == subject, BasicConstraints CA:TRUE)
+  Signature alg:   SHA256WithRSAEncryption
+
+The certificate has an effectively unlimited validity period (not after
+2268-07-07) and does not need to be regenerated for the foreseeable future.
+
+Regeneration
+------------
+If the certificate ever needs to be replaced (e.g. due to a change in key-type
+requirements), generate a new self-signed certificate and key with:
+
+  openssl req -x509 -newkey rsa:4096 -keyout test-server.key \
+      -out test-server.crt -days 90000 \
+      -subj "/C=FR/ST=France/L=Grenoble/O=QtContributor/CN=qhttpsservertest.com" \
+      -addext "basicConstraints=critical,CA:TRUE"
+
+The private key has no passphrase. This is acceptable for test data that is
+never deployed to production.

@@ -250,7 +250,60 @@ QHttpServer::QHttpServer(QObject *parent)
                 });
     \endcode
 
-    \sa QHttpServerRouter::addRule, addAfterRequestHandler
+    \section2 Streaming Request Body
+
+    If the handler accepts a \c{std::shared_ptr<QHttpServerRequestBodyStream>}
+    as its second-to-last argument (after \l QHttpServerRequest and before
+    \l QHttpServerResponder), the route is a streaming route. The handler is
+    invoked as soon as the HTTP headers are fully parsed, without waiting for
+    the complete request body. The body data is delivered incrementally via
+    \l QHttpServerRequestBodyStream signals.
+
+    \note After-request handlers registered with \l addAfterRequestHandler()
+    are not invoked for streaming routes. After-request handlers operate on
+    \l QHttpServerResponse objects, but streaming handlers send the response
+    directly via \l QHttpServerResponder. By the time the body stream
+    finishes, the response has typically already been (at least partially)
+    sent, so there is no \l QHttpServerResponse to post-process.
+
+    \note A streaming route takes precedence over WebSocket upgrades: if an
+    incoming WebSocket upgrade request matches a streaming route (for
+    example, when the route is registered with
+    \l{QHttpServerRequest::Method::AnyKnown}), the request is dispatched to
+    the streaming route's handler and the upgrade is never performed.
+    Register streaming routes with an explicit method (for example,
+    \l{QHttpServerRequest::Method::Post}) to keep serving WebSocket
+    endpoints from the same path.
+
+    The body stream is best accepted as a const reference, so that the
+    first copy of the shared pointer only happens where it is captured,
+    for example by the signal handlers below. The \c responder must be
+    moved into a \c std::shared_ptr captured by the signal handlers, to
+    ensure it outlives the handler function:
+
+    \code
+    server.route("/upload", QHttpServerRequest::Method::Post,
+        [](const QHttpServerRequest &,
+           const std::shared_ptr<QHttpServerRequestBodyStream> &body,
+           QHttpServerResponder &&responder) {
+            auto responderPtr = std::make_shared<QHttpServerResponder>(std::move(responder));
+            auto file = std::make_shared<QFile>("/tmp/upload.bin");
+            file->open(QIODevice::WriteOnly);
+
+            QObject::connect(body.get(),
+                             &QHttpServerRequestBodyStream::dataReceived,
+                             body.get(),
+                             [file](const QByteArray &chunk) { file->write(chunk); });
+            QObject::connect(body.get(),
+                             &QHttpServerRequestBodyStream::finished,
+                             [responderPtr, file]() {
+                                 file->close();
+                                 responderPtr->write(QHttpServerResponder::StatusCode::Ok);
+                             });
+        });
+    \endcode
+
+    \sa QHttpServerRouter::addRule, addAfterRequestHandler, QHttpServerRequestBodyStream
 */
 
 /*! \fn template <typename Rule = QHttpServerRouterRule, typename Functor> Rule *QHttpServer::route(const QString &pathPattern, const QObject *context, Functor &&slot)
@@ -427,6 +480,11 @@ bool QHttpServer::handleRequest(const QHttpServerRequest &request, QHttpServerRe
 {
     Q_D(QHttpServer);
     return d->router.handleRequest(request, responder);
+}
+
+bool QHttpServerPrivate::isStreamingRoute(const QHttpServerRequest &request)
+{
+    return router.isStreamingRoute(request);
 }
 
 /*!

@@ -85,7 +85,8 @@ struct ViewTraits {
 
         static constexpr bool ValidPosition =
             (I == FTraits::ArgumentIndexMax ||
-             I == FTraits::ArgumentIndexMax - 1);
+             I == FTraits::ArgumentIndexMax - 1 ||
+             I == FTraits::ArgumentIndexMax - 2);
         static constexpr bool ValidAll = TypeCVRefMatched && ValidPosition;
 
         static constexpr bool AssertCondition =
@@ -98,8 +99,9 @@ struct ViewTraits {
 
         static_assert(AssertConditionOrder,
                       "ViewHandler arguments error: "
-                      "QHttpServerRequest or QHttpServerResponder"
-                      " can only be one of the two last arguments");
+                      "QHttpServerRequest, QHttpServerResponder, or "
+                      "std::shared_ptr<QHttpServerRequestBodyStream>"
+                      " can only be one of the three last arguments");
     };
 
     template<int I, typename T>

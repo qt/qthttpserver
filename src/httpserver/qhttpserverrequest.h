@@ -22,7 +22,9 @@ QT_BEGIN_NAMESPACE
 class QRegularExpression;
 class QString;
 class QHttpHeaders;
+class QHttpServer;
 class QHttpServerParser;
+class QHttpServerRequestBodyStream;
 
 class QHttpServerRequestPrivate;
 QT_DECLARE_QESDP_SPECIALIZATION_DTOR(QHttpServerRequestPrivate)
@@ -30,6 +32,7 @@ QT_DECLARE_QESDP_SPECIALIZATION_DTOR(QHttpServerRequestPrivate)
 class QHttpServerRequest final
 {
     friend class QHttpServerResponse;
+    friend class QHttpServer;
     friend class QHttpServerParser;
     friend class QHttpServerStream;
     friend class QHttpServerHttp1ProtocolHandler;
@@ -72,6 +75,8 @@ public:
     Q_HTTPSERVER_EXPORT const QHttpHeaders &headers() const &;
     Q_HTTPSERVER_EXPORT QHttpHeaders headers() &&;
     Q_HTTPSERVER_EXPORT QByteArray body() const;
+    Q_HTTPSERVER_EXPORT bool isStreaming() const;
+
     Q_HTTPSERVER_EXPORT QHostAddress remoteAddress() const;
     Q_HTTPSERVER_EXPORT quint16 remotePort() const;
     Q_HTTPSERVER_EXPORT QHostAddress localAddress() const;
@@ -102,6 +107,8 @@ private:
                                                     quint16 localPort,
                                                     const QSslConfiguration &sslConfiguration);
 #endif
+
+    Q_HTTPSERVER_EXPORT std::shared_ptr<QHttpServerRequestBodyStream> sharedBodyStream() const;
 
     QExplicitlySharedDataPointer<QHttpServerRequestPrivate> d;
 };

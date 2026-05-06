@@ -544,6 +544,49 @@ void QAbstractHttpServer::addWebSocketUpgradeVerifierImpl(const QObject *context
     \sa handleRequest(), addWebSocketUpgradeVerifier()
 */
 
+/*!
+    \since 6.14
+
+    Returns \c true if \a request should be handled as a streaming route.
+
+    A streaming route is one where the protocol handler invokes the request
+    handler as soon as the HTTP headers have been parsed, without waiting for
+    the full request body to arrive. The body is then delivered incrementally
+    through a \l QHttpServerRequestBodyStream, which the handler receives as
+    one of its arguments instead of through \l QHttpServerRequest::body().
+
+    \l QHttpServer returns \c true for requests that match a route whose
+    handler receives a \l QHttpServerRequestBodyStream; it returns \c false
+    for any request handled by a \l QAbstractHttpServer subclass that does
+    not use \l QHttpServer::route(). When a request qualifies as a streaming
+    route, the protocol handler will:
+
+    \list
+    \li Invoke the handler before the request body has been fully received.
+    \li Deliver the body via \l QHttpServerRequestBodyStream signals rather
+       than buffering it; \l QHttpServerRequest::body() returns an empty
+       QByteArray and \l QHttpServerRequest::isStreaming() returns \c true.
+    \li Not invoke after-request handlers registered with
+       \l QHttpServer::addAfterRequestHandler(), as those operate on
+       \l QHttpServerResponse objects, which are not produced by streaming
+       handlers.
+    \endlist
+
+    \sa QHttpServerRequest::isStreaming(), QHttpServerRequestBodyStream,
+        QHttpServer::route()
+*/
+bool QAbstractHttpServer::isStreamingRoute(const QHttpServerRequest &request)
+{
+    Q_D(QAbstractHttpServer);
+    return d->isStreamingRoute(request);
+}
+
+bool QAbstractHttpServerPrivate::isStreamingRoute(const QHttpServerRequest &request)
+{
+    Q_UNUSED(request);
+    return false;
+}
+
 #if QT_CONFIG(ssl)
 /*!
     \since 6.8

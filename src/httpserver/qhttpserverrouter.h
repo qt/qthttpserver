@@ -23,6 +23,7 @@ class QHttpServerRequest;
 class QHttpServerRouterRule;
 
 class QHttpServerRouterPrivate;
+class QHttpServerPrivate;
 class QHttpServerRouter
 {
     Q_DECLARE_PRIVATE(QHttpServerRouter)
@@ -66,6 +67,10 @@ public:
                                            QHttpServerResponder &responder) const;
 
 private:
+    friend class QHttpServer;
+    friend class QHttpServerPrivate;
+
+    Q_HTTPSERVER_EXPORT bool isStreamingRoute(const QHttpServerRequest &request) const;
     template<typename ViewTraits, size_t ... Idx>
     QHttpServerRouterRule *addRuleHelper(std::unique_ptr<QHttpServerRouterRule> rule,
                        std::index_sequence<Idx...>)

@@ -32,6 +32,7 @@ public:
     QPointer<const QObject> context;
 
     QRegularExpression pathRegexp;
+    bool isStreaming = false;
 };
 
 QT_END_NAMESPACE

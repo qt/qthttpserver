@@ -12,6 +12,8 @@
 #include <QtHttpServer/qhttpserverrequest.h>
 #include <QtHttpServer/qhttpserverresponder.h>
 #include <QtHttpServer/qhttpserverresponse.h>
+#include <QtHttpServer/qhttpserverrequestbodystream.h>
+#include <QtHttpServer/qhttpserver.h>
 #if QT_CONFIG(localserver)
 #include <QtNetwork/qlocalsocket.h>
 #endif
@@ -303,6 +305,11 @@ void QHttpServerHttp1ProtocolHandler::responderDestroyed(quint32 streamId)
     }
     Q_ASSERT(handlingRequest);
     handlingRequest = false;
+    // A streaming request is not done until its body has been fully received
+    // as well; finishStreamingRequest() resumes listening in that case.
+    if (streamingMode)
+        return;
+
     if (state == TransferState::Ready)
         resumeListening();
 }
@@ -339,19 +346,40 @@ void QHttpServerHttp1ProtocolHandler::startHandlingRequest()
 
 void QHttpServerHttp1ProtocolHandler::socketDisconnected()
 {
+    if (streamingMode) {
+        auto stream = std::move(bodyStream);
+        if (stream)
+            stream->emitErrorOccurred(u"Connection closed before body was fully received"_s);
+        streamingMode = false;
+    }
+    // A responder the application still holds keeps this handler alive until
+    // responderDestroyed() runs, which then deletes it via resumeListening().
     if (!handlingRequest)
         deleteLater();
 }
 
 void QHttpServerHttp1ProtocolHandler::handleReadyRead()
 {
-    if (handlingRequest || state != TransferState::Ready)
+    if (state != TransferState::Ready)
+        return;
+
+    if (streamingMode) {
+        handleStreamingBody();
+        return;
+    }
+
+    if (handlingRequest)
         return;
 
     lastActiveTimer.restart();
 
     if (!socket->isTransactionStarted())
         socket->startTransaction();
+
+    // parse() clears the parser and starts on a new request when the previous
+    // one is complete: forget that request's route decision along with it.
+    if (parser.state == QHttpServerParser::State::AllDone)
+        streamingRoute.reset();
 
     auto requestReceived = parser.parse(socket);
     if (!requestReceived) {
@@ -364,14 +392,32 @@ void QHttpServerHttp1ProtocolHandler::handleReadyRead()
         return;
     }
 
+    // The route can only be matched once the request line and headers are
+    // complete; a partial read of those has to wait for more data.
+    if (parser.state != QHttpServerParser::State::ReadingData
+        && parser.state != QHttpServerParser::State::AllDone) {
+        return;
+    }
+
 #if QT_CONFIG(ssl)
     auto request = QHttpServerRequest::create(parser, sslConfiguration);
 #else
     auto request = QHttpServerRequest::create(parser);
 #endif
 
+    // Decide once per request: handleReadyRead() runs again for every chunk
+    // of a body that is not fully received yet.
+    if (!streamingRoute)
+        streamingRoute = server->isStreamingRoute(request);
+
+    if (*streamingRoute) {
+        socket->commitTransaction();
+        handleStreamingRequest(std::move(request));
+        return;
+    }
+
     if (parser.state != QHttpServerParser::State::AllDone)
-        return; // Partial read
+        return; // Partial read of the body
 
     qCDebug(lcHttpServerHttp1Handler) << "Request:" << request;
     useHttp1_1 = request.d->minorVersion == 1;
@@ -641,7 +687,9 @@ void QHttpServerHttp1ProtocolHandler::completeWriting()
     state = TransferState::Ready;
     if (closeAfterCurrentRequest()) {
         closeConnection();
-    } else if (!handlingRequest) {
+    } else if (!handlingRequest && !streamingMode) {
+        // While a request body is still being received, readyRead stays
+        // connected and finishStreamingRequest() resumes when it's complete.
         resumeListening();
     }
 }
@@ -659,7 +707,15 @@ void QHttpServerHttp1ProtocolHandler::addConnectionAndKeepAliveHeaders(QHttpHead
 
 void QHttpServerHttp1ProtocolHandler::checkKeepAliveTimeout()
 {
-    if (handlingRequest || state != TransferState::Ready)
+    if (state != TransferState::Ready)
+        return;
+
+    // Don't abort under a handler that may still be writing its response.
+    // A handler whose request body is still streaming may be alive but
+    // merely waiting for the client, though: then, as for any other partially
+    // received body, the timeout limits the client's inactivity
+    // (handleStreamingBody() restarts the timer for every chunk).
+    if (handlingRequest && !streamingMode)
         return;
 
     if (lastActiveTimer.durationElapsed() > server->configuration().keepAliveTimeout()) {
@@ -682,6 +738,126 @@ void QHttpServerHttp1ProtocolHandler::closeConnection()
                                   Qt::QueuedConnection);
 #endif
     }
+}
+
+void QHttpServerHttp1ProtocolHandler::handleStreamingBody()
+{
+    if (!streamingMode || !bodyStream)
+        return;
+
+    // A peer closing the connection is reported by socketDisconnected(); until
+    // more data arrives there is nothing to do (atEnd() would not tell: it is
+    // true whenever no data is buffered, connection or not).
+    if (socket->bytesAvailable() == 0)
+        return;
+
+    // The client is still sending: restart the inactivity timeout, as
+    // handleReadyRead() does for every other chunk of a request.
+    lastActiveTimer.restart();
+
+    parser.parse(socket);
+
+    if (parser.state == QHttpServerParser::State::AllDone)
+        finishStreamingRequest(bodyStream);
+}
+
+void QHttpServerHttp1ProtocolHandler::finishStreamingRequest(
+        std::shared_ptr<QHttpServerRequestBodyStream> stream)
+{
+    Q_ASSERT(streamingMode);
+    Q_ASSERT(stream);
+    bodyStream.reset();
+
+    // Emit while still in streaming mode, so that a responder destroyed by a
+    // slot connected to finished() leaves resuming the connection to us.
+    stream->emitFinished();
+    streamingMode = false;
+
+    // Like for any request whose responder outlives handleReadyRead(): stop
+    // reading while the application may still be writing its response, and let
+    // responderDestroyed() (or completeWriting()) resume listening. Resume
+    // right away if the responder is already gone.
+    disconnect(socket, &QIODevice::readyRead,
+               this, &QHttpServerHttp1ProtocolHandler::handleReadyRead);
+    if (!handlingRequest && state == TransferState::Ready)
+        resumeListening();
+}
+
+void QHttpServerHttp1ProtocolHandler::handleStreamingRequest(QHttpServerRequest &&request)
+{
+    useHttp1_1 = request.d->minorVersion == 1;
+    auto connectionHeader =
+            QByteArray(request.headers().value(QHttpHeaders::WellKnownHeader::Connection,
+                                               useHttp1_1 ? "keep-alive" : "close")).toLower();
+    keepAlive = connectionHeader.contains("keep-alive");
+
+    const bool alreadyAllDone = (parser.state == QHttpServerParser::State::AllDone);
+    QByteArray alreadyReceived;
+    if (alreadyAllDone) {
+        if (!parser.body.isEmpty())
+            alreadyReceived = parser.body;
+    } else {
+        if (!parser.bodyBuffer.isEmpty())
+            alreadyReceived = parser.bodyBuffer.readAll();
+    }
+
+    streamingMode = true;
+    handlingRequest = true;
+
+    QHttpServerResponder responder(this);
+    connectResponder(responder.d_ptr);
+
+    QHostAddress peerAddress = tcpSocket ? tcpSocket->peerAddress()
+                                         : QHostAddress::LocalHost;
+    if (!m_filter->isRequestAllowed(peerAddress)) {
+        responder.sendResponse(
+                QHttpServerResponse(QHttpServerResponder::StatusCode::Forbidden));
+        closeConnection();
+        return;
+    }
+    if (!m_filter->isRequestWithinRate(peerAddress)) {
+        responder.sendResponse(
+                QHttpServerResponse(QHttpServerResponder::StatusCode::TooManyRequests));
+        closeConnection();
+        return;
+    }
+
+    // Keep a local reference: the member can be unset while the handler runs
+    // (e.g. by socketDisconnected()), and user code runs in handleRequest().
+    auto stream = std::make_shared<QHttpServerRequestBodyStream>();
+    bodyStream = stream;
+    stream->setTotalBytes(parser.bodyLength);
+
+    request.d->bodyStream = stream.get();
+    request.d->sharedBodyStream = stream;
+
+    if (!alreadyAllDone) {
+        const std::weak_ptr<QHttpServerRequestBodyStream> weakStream = stream;
+        parser.setBodyChunkCallback(
+                [weakStream](const QByteArray &chunk) {
+                    if (auto stream = weakStream.lock()) {
+                        stream->addBytesReceived(chunk.size());
+                        stream->emitDataReceived(chunk);
+                    }
+                });
+    }
+
+    if (!server->handleRequest(request, responder))
+        server->missingHandler(request, responder);
+
+    // The stream may have been finished or failed already, if user code
+    // running in handleRequest() re-entered the event loop.
+    if (!streamingMode)
+        return;
+
+    if (!alreadyReceived.isEmpty()) {
+        stream->addBytesReceived(alreadyReceived.size());
+        stream->emitDataReceived(alreadyReceived);
+    }
+    if (alreadyAllDone)
+        finishStreamingRequest(stream);
+    else if (socket->bytesAvailable() > 0)
+        handleStreamingBody();
 }
 
 QT_END_NAMESPACE

@@ -62,6 +62,12 @@ public:
     void handleNewConnections();
     bool verifyThreadAffinity(const QObject *contextObject) const;
 
+    // Virtual in the private class to allow QHttpServerPrivate to override
+    // without breaking the binary compatibility of QAbstractHttpServer.
+    // The public function is marked QT7_ONLY(virtual); in Qt 7 the
+    // d-pointer indirection can be removed and this override made directly.
+    virtual bool isStreamingRoute(const QHttpServerRequest &request);
+
 #if QT_CONFIG(localserver)
     void handleNewLocalConnections();
 #endif

@@ -239,6 +239,7 @@ private slots:
     void missingHandler();
     void pipelinedFutureRequests();
     void requestNotOverwritten();
+    void routeStreamingBody();
     void parallelFutureRequests();
     void slowReader();
     void concurrentRequestBack();
@@ -524,6 +525,31 @@ void tst_QHttpServer::initTestCase()
 
     httpserver.route("/post-body", QHttpServerRequest::Method::Post, this,
                      [](const QHttpServerRequest &request) { return request.body(); });
+
+    httpserver.route("/streaming-post-body", QHttpServerRequest::Method::Post, this,
+                              [](const QHttpServerRequest &request,
+                                 std::shared_ptr<QHttpServerRequestBodyStream> body,
+                                 QHttpServerResponder &&responder) {
+        auto responderPtr = std::make_shared<QHttpServerResponder>(std::move(responder));
+        auto collected = std::make_shared<QByteArray>();
+
+        QObject::connect(body.get(), &QHttpServerRequestBodyStream::dataReceived,
+                         body.get(),
+                         [collected](const QByteArray &chunk) {
+                             collected->append(chunk);
+                         });
+
+        QObject::connect(body.get(), &QHttpServerRequestBodyStream::finished,
+                         body.get(),
+                         [request, responderPtr, collected]() {
+                             const QByteArray response =
+                                     QString("isStreaming=%1,body=%2")
+                                             .arg(request.isStreaming() ? "true" : "false")
+                                             .arg(QString::fromUtf8(*collected))
+                                             .toUtf8();
+                             responderPtr->write(response, "text/plain"_ba);
+                         });
+    });
 
     httpserver.route("/file/", this, [] (const QString &file) {
         return QHttpServerResponse::fromFile(QFINDTESTDATA("data/"_L1 + file));
@@ -1786,6 +1812,33 @@ void tst_QHttpServer::requestNotOverwritten()
 #else
     QSKIP("QtConcurrent is not available, skipping test");
 #endif // QT_CONFIG(concurrent)
+}
+
+void tst_QHttpServer::routeStreamingBody()
+{
+    QFETCH_GLOBAL(bool, useSsl);
+    QFETCH_GLOBAL(bool, useHttp2);
+    QString urlBase = useSsl ? sslUrlBase : clearUrlBase;
+
+    QNetworkRequest request(QUrl{urlBase.arg("/streaming-post-body")});
+    request.setHeader(QNetworkRequest::ContentTypeHeader, "text/plain");
+    request.setAttribute(QNetworkRequest::Http2AllowedAttribute, useHttp2);
+
+    std::unique_ptr<QNetworkReply> reply(networkAccessManager.post(request, "stream body test"));
+
+    QTRY_VERIFY(reply->isFinished());
+
+    const QVariant sslUsed = reply->attribute(QNetworkRequest::ConnectionEncryptedAttribute);
+    QVERIFY(sslUsed.isValid());
+    QCOMPARE(sslUsed.toBool(), useSsl);
+
+    const QVariant http2Used = reply->attribute(QNetworkRequest::Http2WasUsedAttribute);
+    QVERIFY(http2Used.isValid());
+    QCOMPARE(http2Used.toBool(), useHttp2);
+
+    QCOMPARE(reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt(), 200);
+    QCOMPARE(reply->readAll(),
+             QByteArray("isStreaming=true,body=stream body test"));
 }
 
 void tst_QHttpServer::parallelFutureRequests()

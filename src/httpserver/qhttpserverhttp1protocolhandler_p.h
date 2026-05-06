@@ -14,6 +14,9 @@
 
 #include <QtCore/qelapsedtimer.h>
 
+#include <memory>
+#include <optional>
+
 //
 //  W A R N I N G
 //  -------------
@@ -28,6 +31,7 @@ QT_BEGIN_NAMESPACE
 
 class QTcpSocket;
 class QAbstractHttpServer;
+class QHttpServerRequestBodyStream;
 #if QT_CONFIG(localserver)
 class QLocalSocket;
 #endif
@@ -76,6 +80,10 @@ private:
     void resumeListening();
     void closeConnection();
 
+    void handleStreamingBody();
+    void handleStreamingRequest(QHttpServerRequest &&request);
+    void finishStreamingRequest(std::shared_ptr<QHttpServerRequestBodyStream> stream);
+
     QAbstractHttpServer *server;
     QIODevice *socket;
     QTcpSocket *tcpSocket;
@@ -101,6 +109,12 @@ private:
     bool keepAlive = true;
     bool forceClose = false;
     bool closeAfterCurrentRequest() const { return !keepAlive || forceClose; }
+    bool streamingMode = false;
+    std::shared_ptr<QHttpServerRequestBodyStream> bodyStream;
+    // Result of server->isStreamingRoute() for the request being parsed,
+    // decided once per request once its headers are complete (and reset
+    // when the parser starts on the next request).
+    std::optional<bool> streamingRoute;
     void completeWriting();
 
     template <qint64 BUFFERSIZE>

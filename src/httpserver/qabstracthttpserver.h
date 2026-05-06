@@ -107,6 +107,10 @@ protected:
     virtual void missingHandler(const QHttpServerRequest &request,
                                 QHttpServerResponder &responder) = 0;
 
+    // TODO (Qt 7): remove the d-pointer indirection in
+    // QAbstractHttpServerPrivate and make this a plain virtual.
+    QT7_ONLY(virtual) bool isStreamingRoute(const QHttpServerRequest &request);
+
 private:
     Q_DECLARE_PRIVATE(QAbstractHttpServer)
 };
