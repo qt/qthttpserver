@@ -155,6 +155,24 @@ void bindHttp2Server(QAbstractHttpServer &server)
     QVERIFY2(server.bind(sslserver.get()), "HTTPS server bind failed");
     sslserver.release(); // owned by server now
 }
+
+// The header of an HTTP/2 request for https://example.com/.
+HPack::HttpHeader http2RequestHeaders(const QByteArray &method = "GET"_ba)
+{
+    return {
+        { ":authority", "example.com" },
+        { ":method", method },
+        { ":path", "/" },
+        { ":scheme", "https" },
+    };
+}
+
+    struct Http2Client
+    {
+        QSslSocketPtr socket;
+        QHttp2Connection *connection = nullptr;
+        QHttp2Stream *stream = nullptr;
+    };
 #endif // QT_CONFIG(ssl)
 
 } // namespace
@@ -210,6 +228,9 @@ private:
 #if QT_CONFIG(ssl)
     QSslSocketPtr createNewConnection(const QTcpServer *server);
     bool hasServerAlpn = false;
+
+    void connectHttp2(const QAbstractHttpServer &server, Http2Client &client);
+
 #endif // QT_CONFIG(ssl)
 };
 
@@ -846,6 +867,26 @@ QSslSocketPtr tst_QAbstractHttpServer::createNewConnection(const QTcpServer * se
 
     return socketPtr;
 }
+
+void tst_QAbstractHttpServer::connectHttp2(const QAbstractHttpServer &server, Http2Client &client)
+{
+    client.socket = createNewConnection(server.servers().constLast());
+    QVERIFY(client.socket->isEncrypted());
+    QCOMPARE(client.socket->state(), QAbstractSocket::ConnectedState);
+
+    client.connection = QHttp2Connection::createDirectConnection(client.socket.get(), {});
+    QVERIFY(client.connection);
+    QSignalSpy settingsFrameReceivedSpy{ client.connection,
+                                         &QHttp2Connection::settingsFrameReceived };
+    connect(client.socket.get(), &QIODevice::readyRead, client.connection,
+            &QHttp2Connection::handleReadyRead);
+    client.connection->handleReadyRead();
+
+    client.stream = client.connection->createStream().unwrap();
+    QVERIFY(client.stream);
+    QVERIFY(settingsFrameReceivedSpy.wait());
+}
+
 #endif // QT_CONFIG(ssl)
 
 void tst_QAbstractHttpServer::http2handshake()
@@ -1036,39 +1077,22 @@ void tst_QAbstractHttpServer::socketDisconnected()
     if (QTest::currentTestFailed())
         return;
 
-    const auto serverPtr = server.servers().constFirst();
-    QSslSocketPtr socket = createNewConnection(serverPtr);
-    QVERIFY(socket->isEncrypted());
-    QCOMPARE(socket->state(), QAbstractSocket::ConnectedState);
-
-    QHttp2Connection *connection = QHttp2Connection::createDirectConnection(socket.get(), {});
-
-    QSignalSpy settingsFrameReceivedSpy{ connection, &QHttp2Connection::settingsFrameReceived };
-    connect(socket.get(), &QIODevice::readyRead, connection, &QHttp2Connection::handleReadyRead);
-    connection->handleReadyRead();
-
-    auto stream = connection->createStream().unwrap();
-    QVERIFY(stream);
-
-    QVERIFY(settingsFrameReceivedSpy.wait());
+    Http2Client client;
+    connectHttp2(server, client);
+    if (QTest::currentTestFailed())
+        return;
 
     // disconnect while request is being processed on server
     QTimer timer;
-    connect(&timer, &QTimer::timeout, this, [&server, &socket, &timer] {
+    connect(&timer, &QTimer::timeout, this, [&server, &client, &timer] {
         if (server.handlingStarted) {
-            socket->disconnectFromHost();
+            client.socket->disconnectFromHost();
             timer.stop();
         }
     });
     timer.start(100);
 
-    HPack::HttpHeader headers = HPack::HttpHeader{
-       { ":authority", "example.com" },
-       { ":method", "GET" },
-       { ":path", "/" },
-       { ":scheme", "https" },
-    };
-    stream->sendHEADERS(headers, true);
+    client.stream->sendHEADERS(http2RequestHeaders(), true);
 
     QTRY_VERIFY(server.handlingFinished);
 
@@ -1128,52 +1152,22 @@ void tst_QAbstractHttpServer::keepAliveTimeout()
     if (QTest::currentTestFailed())
         return;
 
-    const auto serverPtr = server.servers().constLast();
-
     // create two HTTP/2 connections
-    QSslSocketPtr socket1 = createNewConnection(serverPtr);
-    QVERIFY(socket1->isEncrypted());
-    QCOMPARE(socket1->state(), QAbstractSocket::ConnectedState);
+    Http2Client client1;
+    connectHttp2(server, client1);
+    if (QTest::currentTestFailed())
+        return;
+    Http2Client client2;
+    connectHttp2(server, client2);
+    if (QTest::currentTestFailed())
+        return;
+    // send a request on client1
+    client1.stream->sendHEADERS(http2RequestHeaders(), true);
 
-    QSslSocketPtr socket2 = createNewConnection(serverPtr);
-    QVERIFY(socket2->isEncrypted());
-    QCOMPARE(socket2->state(), QAbstractSocket::ConnectedState);
-
-    QHttp2Connection *connection1 = QHttp2Connection::createDirectConnection(socket1.get(), {});
-    QVERIFY(connection1);
-    QHttp2Connection *connection2 = QHttp2Connection::createDirectConnection(socket2.get(), {});
-    QVERIFY(connection2);
-
-    // wait for HTTP/2 handshake
-    QSignalSpy settingsFrameReceivedSpy1{ connection1, &QHttp2Connection::settingsFrameReceived };
-    connect(socket1.get(), &QIODevice::readyRead, connection1, &QHttp2Connection::handleReadyRead);
-    connection1->handleReadyRead();
-
-    QSignalSpy settingsFrameReceivedSpy2{ connection2, &QHttp2Connection::settingsFrameReceived };
-    connect(socket2.get(), &QIODevice::readyRead, connection2, &QHttp2Connection::handleReadyRead);
-    connection2->handleReadyRead();
-
-    auto stream1 = connection1->createStream().unwrap();
-    QVERIFY(stream1);
-    QVERIFY(settingsFrameReceivedSpy1.wait());
-
-    auto stream2 = connection2->createStream().unwrap();
-    QVERIFY(stream2);
-    QVERIFY(settingsFrameReceivedSpy2.wait());
-
-    // send a request on socket1
-    HPack::HttpHeader headers = {
-                                  { ":authority", "example.com" },
-                                  { ":method", "GET" },
-                                  { ":path", "/" },
-                                  { ":scheme", "https" },
-                                };
-    stream1->sendHEADERS(headers, true);
-
-    // the idle socket should be closed after timeout
-    QTRY_VERIFY_WITH_TIMEOUT(socket2->state() == QAbstractSocket::UnconnectedState, 6000);
+    // the idle connection should be closed after timeout
+    QTRY_VERIFY_WITH_TIMEOUT(client2.socket->state() == QAbstractSocket::UnconnectedState, 6000);
     // the active connection should remain open
-    QVERIFY(socket1->state() == QAbstractSocket::ConnectedState);
+    QVERIFY(client1.socket->state() == QAbstractSocket::ConnectedState);
 #endif // QT_CONFIG(ssl)
 }
 
@@ -1715,33 +1709,20 @@ void tst_QAbstractHttpServer::http2InvalidContentLength()
     if (QTest::currentTestFailed())
         return;
 
-    const auto serverPtr = server.servers().constFirst();
-    QSslSocketPtr socket = createNewConnection(serverPtr);
-    QVERIFY(socket->isEncrypted());
-
-    QHttp2Connection *connection = QHttp2Connection::createDirectConnection(socket.get(), {});
-    QSignalSpy settingsFrameReceivedSpy{ connection, &QHttp2Connection::settingsFrameReceived };
-    connect(socket.get(), &QIODevice::readyRead, connection, &QHttp2Connection::handleReadyRead);
-    connection->handleReadyRead();
-
-    auto stream = connection->createStream().unwrap();
-    QVERIFY(stream);
-    QVERIFY(settingsFrameReceivedSpy.wait());
+    Http2Client client;
+    connectHttp2(server, client);
+    if (QTest::currentTestFailed())
+        return;
 
     // A Content-Length that cannot be represented is an invalid (malformed)
     // request. The server must reset the stream with PROTOCOL_ERROR rather than
     // dispatch it.
-    HPack::HttpHeader headers = HPack::HttpHeader{
-        { ":authority", "example.com" },
-        { ":method", "POST" },
-        { ":path", "/" },
-        { ":scheme", "https" },
-        { "content-length", "18446744073709551615" },
-    };
-    stream->sendHEADERS(headers, true);
+    HPack::HttpHeader headers = http2RequestHeaders("POST"_ba);
+    headers.push_back({ "content-length"_ba, "18446744073709551615"_ba });
+    client.stream->sendHEADERS(headers, true);
 
-    QTRY_VERIFY(stream->wasResetbyPeer());
-    QCOMPARE(stream->RST_STREAMCodeReceived(), quint32(Http2::PROTOCOL_ERROR));
+    QTRY_VERIFY(client.stream->wasResetbyPeer());
+    QCOMPARE(client.stream->RST_STREAMCodeReceived(), quint32(Http2::PROTOCOL_ERROR));
     QVERIFY(!server.handleRequestCalled);
 #else
     QSKIP("TLS/SSL is not available, skipping test");
@@ -1973,29 +1954,16 @@ void tst_QAbstractHttpServer::http2RequestFilterClosesConnection()
     config.setWhitelist(whitelist);
     server.setConfiguration(config);
 
-    QSslSocketPtr socket = createNewConnection(server.servers().constFirst());
-    QVERIFY(socket->isEncrypted());
-    QCOMPARE(socket->sslConfiguration().nextNegotiatedProtocol(),
+    Http2Client client;
+    connectHttp2(server, client);
+    if (QTest::currentTestFailed())
+        return;
+    QCOMPARE(client.socket->sslConfiguration().nextNegotiatedProtocol(),
              QSslConfiguration::ALPNProtocolHTTP2);
 
-    QHttp2Connection *connection = QHttp2Connection::createDirectConnection(socket.get(), {});
-    QSignalSpy settingsFrameReceivedSpy{ connection, &QHttp2Connection::settingsFrameReceived };
-    QSignalSpy goawaySpy{ connection, &QHttp2Connection::receivedGOAWAY };
-    connect(socket.get(), &QIODevice::readyRead, connection, &QHttp2Connection::handleReadyRead);
-    connection->handleReadyRead();
-
-    auto stream = connection->createStream().unwrap();
-    QVERIFY(stream);
-    QSignalSpy headersSpy{ stream, &QHttp2Stream::headersReceived };
-    QVERIFY(settingsFrameReceivedSpy.wait());
-
-    const HPack::HttpHeader headers = {
-        { ":authority", "example.com" },
-        { ":method", "GET" },
-        { ":path", "/" },
-        { ":scheme", "https" },
-    };
-    QVERIFY(stream->sendHEADERS(headers, true));
+    QSignalSpy goawaySpy{ client.connection, &QHttp2Connection::receivedGOAWAY };
+    QSignalSpy headersSpy{ client.stream, &QHttp2Stream::headersReceived };
+    QVERIFY(client.stream->sendHEADERS(http2RequestHeaders(), true));
 
     // The denied request is answered with 403...
     QTRY_COMPARE(headersSpy.size(), 1);
@@ -2010,7 +1978,7 @@ void tst_QAbstractHttpServer::http2RequestFilterClosesConnection()
     // ...and then the server announces GOAWAY and closes the connection
     QTRY_VERIFY(goawaySpy.size() >= 1);
     QCOMPARE(goawaySpy.at(0).at(0).value<Http2::Http2Error>(), Http2::HTTP2_NO_ERROR);
-    QTRY_COMPARE(socket->state(), QAbstractSocket::UnconnectedState);
+    QTRY_COMPARE(client.socket->state(), QAbstractSocket::UnconnectedState);
 
     QCOMPARE(server.handledRequests, 0);
 #else
@@ -2047,19 +2015,14 @@ void tst_QAbstractHttpServer::http2ConnectionErrorClosesConnection()
     config.setKeepAliveTimeout(std::chrono::seconds(60));
     server.setConfiguration(config);
 
-    QSslSocketPtr socket = createNewConnection(server.servers().constFirst());
-    QVERIFY(socket->isEncrypted());
-    QCOMPARE(socket->sslConfiguration().nextNegotiatedProtocol(),
+    Http2Client client;
+    connectHttp2(server, client);
+    if (QTest::currentTestFailed())
+        return;
+    QCOMPARE(client.socket->sslConfiguration().nextNegotiatedProtocol(),
              QSslConfiguration::ALPNProtocolHTTP2);
 
-    QHttp2Connection *connection = QHttp2Connection::createDirectConnection(socket.get(), {});
-    QSignalSpy settingsFrameReceivedSpy{ connection, &QHttp2Connection::settingsFrameReceived };
-    QSignalSpy goawaySpy{ connection, &QHttp2Connection::receivedGOAWAY };
-    connect(socket.get(), &QIODevice::readyRead, connection, &QHttp2Connection::handleReadyRead);
-    connection->handleReadyRead();
-    auto stream = connection->createStream().unwrap();
-    QVERIFY(stream);
-    QVERIFY(settingsFrameReceivedSpy.wait());
+    QSignalSpy goawaySpy{ client.connection, &QHttp2Connection::receivedGOAWAY };
 
     // A PING frame on a stream other than 0 is a connection error of type
     // PROTOCOL_ERROR (RFC 9113, 6.7). Written by hand, as QHttp2Connection
@@ -2069,13 +2032,13 @@ void tst_QAbstractHttpServer::http2ConnectionErrorClosesConnection()
                                                          "00" // flags
                                                          "00000001" // stream ID
                                                          "0000000000000000"); // opaque data
-    QCOMPARE(socket->write(pingOnStream1), pingOnStream1.size());
+    QCOMPARE(client.socket->write(pingOnStream1), pingOnStream1.size());
 
     // The server announces the error with GOAWAY...
     QTRY_VERIFY(goawaySpy.size() >= 1);
     QCOMPARE(goawaySpy.at(0).at(0).value<Http2::Http2Error>(), Http2::PROTOCOL_ERROR);
     // ...and then closes the connection (RFC 9113, 5.4.1)
-    QTRY_COMPARE(socket->state(), QAbstractSocket::UnconnectedState);
+    QTRY_COMPARE(client.socket->state(), QAbstractSocket::UnconnectedState);
 #else
     QSKIP("TLS/SSL is not available, skipping test");
 #endif // QT_CONFIG(ssl)
