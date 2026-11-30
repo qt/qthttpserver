@@ -17,6 +17,10 @@
 #include <QtNetwork/qtcpserver.h>
 #include <QtNetwork/qtcpsocket.h>
 
+#ifndef QTEST_THROW_ON_FAIL
+# error This test requires QTEST_THROW_ON_FAIL being active.
+#endif
+
 #if QT_CONFIG(localserver)
 #include <QtNetwork/qlocalsocket.h>
 #include <QtNetwork/qlocalserver.h>
@@ -161,17 +165,13 @@ LocalHttpClient::LocalHttpClient(ServerType type)
         QTcpSocket *tcpSocket = new QTcpSocket();
         tcpSocket->connectToHost("localhost", port);
         tcpSocket->waitForConnected();
-        if (!tcpSocket->waitForConnected()) {
-            qCritical("Failed waiting for client TCP socket to be connected");
-            return;
-        }
+        QVERIFY2(tcpSocket->waitForConnected(),
+                 "Failed waiting for client TCP socket to be connected");
         socket = tcpSocket;
 #if QT_CONFIG(ssl)
     } else if (type == SSL) {
-        if (!QSslSocket::supportsSsl()) {
-            qCritical("Client SSL socket requested even though it is not supported");
-            return;
-        }
+        QVERIFY2(QSslSocket::supportsSsl(),
+                 "Client SSL socket requested even though it is not supported");
         QSslSocket *sslSocket = new QSslSocket();
         const QList<QSslError> expectedSslErrors = {
             QSslError(QSslError::SelfSignedCertificate, QSslCertificate(g_certificate)),
@@ -182,24 +182,20 @@ LocalHttpClient::LocalHttpClient(ServerType type)
         };
         sslSocket->ignoreSslErrors(expectedSslErrors);
         sslSocket->connectToHostEncrypted("localhost", sslPort);
-        if (!sslSocket->waitForEncrypted()) {
-            qCritical("Failed waiting for client SSL socket to be encrypted");
-            return;
-        }
+        QVERIFY2(sslSocket->waitForEncrypted(),
+                 "Failed waiting for client SSL socket to be encrypted");
         socket = sslSocket;
 #endif
 #if QT_CONFIG(localserver)
     } else if (type == LOCAL) {
         QLocalSocket *localSocket = new QLocalSocket();
         localSocket->connectToServer(local);
-        if (!localSocket->waitForConnected()) {
-            qCritical("Failed waiting for client local socket to be connected");
-            return;
-        }
+        QVERIFY2(localSocket->waitForConnected(),
+                 "Failed waiting for client local socket to be connected");
         socket = localSocket;
 #endif
     } else {
-        qCritical("Unknown server type");
+        QFAIL("Unknown server type");
     }
 }
 
@@ -237,8 +233,7 @@ QString LocalHttpClient::getSlowRead(const QString &url, qsizetype chunkSize, qs
             socket->waitForReadyRead(10);
         }
         read = socket->readLine(headerBuffer, headerBufferSize);
-        if (read < 0)
-            return u"IO ERROR READING HEADERS"_s; // Error reading header
+        QVERIFY2(read >= 0, "IO error reading headers");
         if (read <= 2)
             break; // End of headers
         QByteArrayView line(headerBuffer, read);
@@ -250,17 +245,15 @@ QString LocalHttpClient::getSlowRead(const QString &url, qsizetype chunkSize, qs
         }
     };
 
-    if (contentLength < 0)
-        return u"CONTENT LENGTH MISSING"_s;
-    else if (contentLength == 0)
+    QVERIFY2(contentLength != -1, "Content-Length field missing");
+    if (contentLength == 0)
         return u""_s; // No content
 
     read = 0;
     QByteArray buffer(contentLength, 0);
     forever {
         qint64 result = socket->read(&buffer[read], qMin(contentLength - read, chunkSize));
-        if (result == -1)
-            return u"IO ERROR READING CONTENT"_s; // IO Error
+        QVERIFY2(result >= 0, "IO error reading content");
         read += result;
         if (read == contentLength)
             break;
@@ -276,8 +269,7 @@ QString LocalHttpClient::postSlow(const QString &url, const QHttpHeaders &header
 {
     Q_ASSERT(socket);
     qint64 result = socket->write(u"POST %1 HTTP/1.1\r\n"_s.arg(url).toUtf8());
-    if (result == -1)
-        return u"ERROR WRITING POST METHOD"_s;
+    QVERIFY2(result >= 0, "Error writing POST method");
 
     for (qsizetype i = 0; i < headers.size(); ++i) {
         QByteArray output;
@@ -286,8 +278,7 @@ QString LocalHttpClient::postSlow(const QString &url, const QHttpHeaders &header
         output.append(headers.valueAt(i));
         output.append("\r\n");
         result = socket->write(output);
-        if (result == -1)
-            return u"ERROR WRITING HEADER LINE"_s;
+        QVERIFY2(result >= 0, "Error writing header line");
 
         QTimer timer;
         timer.setSingleShot(true);
@@ -298,8 +289,7 @@ QString LocalHttpClient::postSlow(const QString &url, const QHttpHeaders &header
             QThread::msleep(remaining);
     }
     result = socket->write("\r\n");
-    if (result == -1)
-        return u"ERROR ENDING HEADERS"_s;
+    QVERIFY2(result >= 0, "Error ending headers");
 
     return fetchResults();
 }
@@ -322,8 +312,7 @@ QString LocalHttpClient::fetchResults()
             socket->waitForReadyRead(10);
         }
         read = socket->readLine(buffer, bufferSize);
-        if (read < 0)
-            return u"IO ERROR READING HEADERS"_s; // Error reading header
+        QVERIFY2(read >= 0, "IO error reading header");
         if (read <= 2)
             break; // End of headers
         QByteArrayView line(buffer, read);
@@ -335,18 +324,15 @@ QString LocalHttpClient::fetchResults()
         }
     };
 
-    if (contentLength == -1)
-        return u"CONTENT LENGTH MISSING"_s;
-    else if (contentLength > bufferSize)
-        return u"BUFFER TOO SMALL"_s; // Buffer too small
-    else if (contentLength == 0)
+    QVERIFY2(contentLength != -1, "Content length missing");
+    QVERIFY2(contentLength < bufferSize, "Buffer too small");
+    if (contentLength == 0)
         return u""_s; // No content
 
     read = 0;
     forever {
         qint64 result = socket->read(&buffer[read], contentLength - read);
-        if (result == -1)
-            return u"IO ERROR READING CONTENT"_s; // IO Error
+        QVERIFY2(result >= 0, "IO error reading content");
         read += result;
         if (read == contentLength)
             break;
@@ -558,8 +544,7 @@ void tst_QHttpServerMultithreaded::singleCall()
 
     // Wait for incoming requests to be handled in main thread before they are
     // processed in separate threads
-    while (!future.isFinished())
-        QTest::qWait(1);
+    QTRY_VERIFY(future.isFinished());
 
     QString returned = future.result();
     QCOMPARE(returned, result);
@@ -592,8 +577,7 @@ void tst_QHttpServerMultithreaded::multipleCallsOnEachConnection()
         return results;
     });
 
-    while (!futureLower.isFinished() || !futureUpper.isFinished())
-        QTest::qWait(1);
+    QTRY_VERIFY_WITH_TIMEOUT(futureLower.isFinished() && futureUpper.isFinished(), 10s);
 
     QList<QString> convertedToLower = futureLower.result();
     QList<QString> convertedToUpper = futureUpper.result();
@@ -630,10 +614,8 @@ void tst_QHttpServerMultithreaded::moreConnectionsThanServerThreads()
         });
     };
 
-    while (!std::all_of(futures.begin(), futures.end(),
-                        [](auto &future) { return future.isFinished(); } )) {
-        QTest::qWait(1);
-    }
+    QTRY_VERIFY(std::all_of(futures.begin(), futures.end(),
+                            [](auto &future) { return future.isFinished(); }));
 
     QCOMPARE(getCallCount(), inputs.size() * NumberOfTasks * 2);
     for (qsizetype i = 0; i < NumberOfTasks; ++i) {
@@ -660,10 +642,9 @@ void tst_QHttpServerMultithreaded::readSlow()
         });
     }
 
-    while (!std::all_of(futures.begin(), futures.end(),
-                        [](auto &future) { return future.isFinished(); } )) {
-        QTest::qWait(1);
-    }
+    QTRY_VERIFY_WITH_TIMEOUT(std::all_of(futures.begin(), futures.end(),
+                                         [](auto &future) { return future.isFinished(); }),
+                             20s);
 
     for (qsizetype i = 0; i < NumberOfTasks; ++i) {
         QList<QString> returned = futures[i].results();
@@ -694,10 +675,9 @@ void tst_QHttpServerMultithreaded::postSlow()
         });
     }
 
-    while (!std::all_of(futures.begin(), futures.end(),
-                        [](auto &future) { return future.isFinished(); })) {
-        QTest::qWait(1);
-    }
+    QTRY_VERIFY_WITH_TIMEOUT(std::all_of(futures.begin(), futures.end(),
+                                         [](auto &future) { return future.isFinished(); }),
+                             30s);
 
     for (qsizetype i = 0; i < NumberOfTasks; ++i) {
         QList<QString> returned = futures[i].results();
@@ -733,10 +713,8 @@ void tst_QHttpServerMultithreaded::useSemaphores()
     readySem.acquire(NumberProcessed);
     routeSem.release(NumberProcessed);
 
-    while (!std::all_of(futures.begin(), futures.end(),
-                        [](auto &future) { return future.isFinished(); })) {
-        QTest::qWait(1);
-    }
+    QTRY_VERIFY(std::all_of(futures.begin(), futures.end(),
+                            [](auto &future) { return future.isFinished(); }));
 
     for (qsizetype i = 0; i < NumberProcessed; ++i)
         QCOMPARE(futures[i].result(), QString::number(i));
@@ -765,8 +743,7 @@ void tst_QHttpServerMultithreaded::waitingInParallel()
         return result;
     });
 
-    while (!future1.isFinished() || !future2.isFinished())
-        QTest::qWait(1);
+    QTRY_VERIFY(future1.isFinished() && future2.isFinished());
 
     QCOMPARE(getCallCount(), 4);
 }
@@ -789,10 +766,9 @@ void tst_QHttpServerMultithreaded::waitPipelined()
         });
     }
 
-    while (!std::all_of(futures.begin(), futures.end(),
-                        [](auto &future) { return future.isFinished(); })) {
-        QTest::qWait(1);
-    }
+    QTRY_VERIFY_WITH_TIMEOUT(std::all_of(futures.begin(), futures.end(),
+                                         [](auto &future) { return future.isFinished(); }),
+                             20s);
 
     QCOMPARE(getCallCount(), waitTimes.size() * NumberOfTasks);
     for (qsizetype i = 0; i < NumberOfTasks; ++i) {
@@ -834,10 +810,9 @@ void tst_QHttpServerMultithreaded::waitPipelinedQnam()
                            [](QNetworkReply *reply) { return reply->isFinished(); });
     };
 
-    while (!std::all_of(repliesForTasks.begin(), repliesForTasks.end(),
-                        [&](auto &replies) { return allRepliesFinished(replies); })) {
-        QTest::qWait(1);
-    }
+    QTRY_VERIFY_WITH_TIMEOUT(std::all_of(repliesForTasks.begin(), repliesForTasks.end(),
+                                         [&](auto &task) { return allRepliesFinished(task); }),
+                             10s);
 
     QCOMPARE(getCallCount(), waitTimes.size() * NumberOfTasks);
     QCOMPARE(repliesForTasks.size(), NumberOfTasks);
@@ -869,10 +844,8 @@ void tst_QHttpServerMultithreaded::manyWaitingToRespond()
         });
     }
 
-    while (!std::all_of(futures.begin(), futures.end(),
-                        [](auto &future) { return future.isFinished(); })) {
-        QTest::qWait(1);
-    }
+    QTRY_VERIFY(std::all_of(futures.begin(), futures.end(),
+                            [](auto &future) { return future.isFinished(); }));
 
     QCOMPARE(getCallCount(), NumberOfTasks);
 }
@@ -898,15 +871,9 @@ void tst_QHttpServerMultithreaded::oneSlowManyFast()
         });
     }
 
-    forever {
-        if (slowFuture.isFinished()) {
-            for (auto &fastFuture : fastFutures)
-                QVERIFY(fastFuture.isFinished());
-            break;
-        } else {
-            QTest::qWait(10);
-        }
-    }
+    QTRY_VERIFY(slowFuture.isFinished());
+    QVERIFY(std::all_of(fastFutures.begin(), fastFutures.end(),
+                        [](auto &future) { return future.isFinished(); }));
     QCOMPARE(getCallCount(), NumberOfFastTasks + 1);
 }
 
