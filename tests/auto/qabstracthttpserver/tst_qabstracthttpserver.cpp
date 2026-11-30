@@ -38,6 +38,8 @@
 
 #include <QtTest/private/qtesthelpers_p.h>
 
+#include <memory>
+
 #if QT_CONFIG(ssl)
 
 constexpr char g_privateKey[] = R"(-----BEGIN RSA PRIVATE KEY-----
@@ -136,6 +138,26 @@ typedef std::unique_ptr<QSslSocket> QSslSocketPtr;
 
 using namespace Qt::StringLiterals;
 using namespace std::chrono_literals;
+
+namespace {
+
+#if QT_CONFIG(ssl)
+// Binds a new TLS server, offering HTTP/2 through ALPN, to server.
+void bindHttp2Server(QAbstractHttpServer &server)
+{
+    auto sslserver = std::make_unique<QSslServer>();
+    QSslConfiguration serverConfig = QSslConfiguration::defaultConfiguration();
+    serverConfig.setLocalCertificate(QSslCertificate(g_certificate));
+    serverConfig.setPrivateKey(QSslKey(g_privateKey, QSsl::Rsa));
+    serverConfig.setAllowedNextProtocols({ QSslConfiguration::ALPNProtocolHTTP2 });
+    sslserver->setSslConfiguration(serverConfig);
+    QVERIFY2(sslserver->listen(QHostAddress::LocalHost), "HTTPS server listen failed");
+    QVERIFY2(server.bind(sslserver.get()), "HTTPS server bind failed");
+    sslserver.release(); // owned by server now
+}
+#endif // QT_CONFIG(ssl)
+
+} // namespace
 
 class tst_QAbstractHttpServer : public QObject
 {
@@ -839,15 +861,9 @@ void tst_QAbstractHttpServer::http2handshake()
         void missingHandler(const QHttpServerRequest &, QHttpServerResponder &) override { }
     } server;
 
-    auto sslserver = std::make_unique<QSslServer>();
-    QSslConfiguration serverConfig = QSslConfiguration::defaultConfiguration();
-    serverConfig.setLocalCertificate(QSslCertificate(g_certificate));
-    serverConfig.setPrivateKey(QSslKey(g_privateKey, QSsl::Rsa));
-    serverConfig.setAllowedNextProtocols({ QSslConfiguration::ALPNProtocolHTTP2 });
-    sslserver->setSslConfiguration(serverConfig);
-    QVERIFY2(sslserver->listen(QHostAddress::LocalHost), "HTTPS server listen failed");
-    QVERIFY2(server.bind(sslserver.get()), "HTTPS server bind failed");
-    sslserver.release();
+    bindHttp2Server(server);
+    if (QTest::currentTestFailed())
+        return;
 
     const auto serverPtr = server.servers().constFirst();
     QSslSocketPtr client1 = createNewConnection(serverPtr);
@@ -939,16 +955,9 @@ void tst_QAbstractHttpServer::http2request()
         }
     } server;
 
-    auto sslserver = std::make_unique<QSslServer>();
-    QSslConfiguration serverConfig = QSslConfiguration::defaultConfiguration();
-    serverConfig.setLocalCertificate(QSslCertificate(g_certificate));
-    serverConfig.setPrivateKey(QSslKey(g_privateKey, QSsl::Rsa));
-    serverConfig.setAllowedNextProtocols({ QSslConfiguration::ALPNProtocolHTTP2 });
-    sslserver->setSslConfiguration(serverConfig);
-    QVERIFY2(sslserver->listen(QHostAddress::LocalHost), "HTTPS server listen failed");
-    quint16 port = sslserver->serverPort();
-    QVERIFY2(server.bind(sslserver.get()), "HTTPS server bind failed");
-    sslserver.release();
+    bindHttp2Server(server);
+    if (QTest::currentTestFailed())
+        return;
 
     const auto serverPtr = server.servers().constFirst();
     QNetworkAccessManager manager;
@@ -969,7 +978,7 @@ void tst_QAbstractHttpServer::http2request()
     QUrl url;
     url.setScheme("https");
     url.setHost(serverPtr->serverAddress().toString());
-    url.setPort(port);
+    url.setPort(serverPtr->serverPort());
     url.setPath("/foo");
     QNetworkRequest req(url);
     QNetworkReply *reply = manager.get(req);
@@ -1023,15 +1032,9 @@ void tst_QAbstractHttpServer::socketDisconnected()
         }
     } server;
 
-    auto sslserver = std::make_unique<QSslServer>();
-    QSslConfiguration serverConfig = QSslConfiguration::defaultConfiguration();
-    serverConfig.setLocalCertificate(QSslCertificate(g_certificate));
-    serverConfig.setPrivateKey(QSslKey(g_privateKey, QSsl::Rsa));
-    serverConfig.setAllowedNextProtocols({ QSslConfiguration::ALPNProtocolHTTP2 });
-    sslserver->setSslConfiguration(serverConfig);
-    QVERIFY2(sslserver->listen(QHostAddress::LocalHost), "HTTPS server listen failed");
-    QVERIFY2(server.bind(sslserver.get()), "HTTPS server bind failed");
-    sslserver.release();
+    bindHttp2Server(server);
+    if (QTest::currentTestFailed())
+        return;
 
     const auto serverPtr = server.servers().constFirst();
     QSslSocketPtr socket = createNewConnection(serverPtr);
@@ -1121,15 +1124,9 @@ void tst_QAbstractHttpServer::keepAliveTimeout()
 
     // Test HTTP/2 connection
 
-    auto sslserver = std::make_unique<QSslServer>();
-    QSslConfiguration serverConfig = QSslConfiguration::defaultConfiguration();
-    serverConfig.setLocalCertificate(QSslCertificate(g_certificate));
-    serverConfig.setPrivateKey(QSslKey(g_privateKey, QSsl::Rsa));
-    serverConfig.setAllowedNextProtocols({ QSslConfiguration::ALPNProtocolHTTP2 });
-    sslserver->setSslConfiguration(serverConfig);
-    QVERIFY2(sslserver->listen(QHostAddress::LocalHost), "HTTPS server listen failed");
-    QVERIFY2(server.bind(sslserver.get()), "HTTPS server bind failed");
-    sslserver.release();
+    bindHttp2Server(server);
+    if (QTest::currentTestFailed())
+        return;
 
     const auto serverPtr = server.servers().constLast();
 
@@ -1714,15 +1711,9 @@ void tst_QAbstractHttpServer::http2InvalidContentLength()
         void missingHandler(const QHttpServerRequest &, QHttpServerResponder &) override { }
     } server;
 
-    auto sslserver = std::make_unique<QSslServer>();
-    QSslConfiguration serverConfig = QSslConfiguration::defaultConfiguration();
-    serverConfig.setLocalCertificate(QSslCertificate(g_certificate));
-    serverConfig.setPrivateKey(QSslKey(g_privateKey, QSsl::Rsa));
-    serverConfig.setAllowedNextProtocols({ QSslConfiguration::ALPNProtocolHTTP2 });
-    sslserver->setSslConfiguration(serverConfig);
-    QVERIFY2(sslserver->listen(QHostAddress::LocalHost), "HTTPS server listen failed");
-    QVERIFY2(server.bind(sslserver.get()), "HTTPS server bind failed");
-    sslserver.release();
+    bindHttp2Server(server);
+    if (QTest::currentTestFailed())
+        return;
 
     const auto serverPtr = server.servers().constFirst();
     QSslSocketPtr socket = createNewConnection(serverPtr);
@@ -1970,15 +1961,9 @@ void tst_QAbstractHttpServer::http2RequestFilterClosesConnection()
         }
     } server;
 
-    auto sslserver = std::make_unique<QSslServer>();
-    QSslConfiguration serverConfig = QSslConfiguration::defaultConfiguration();
-    serverConfig.setLocalCertificate(QSslCertificate(g_certificate));
-    serverConfig.setPrivateKey(QSslKey(g_privateKey, QSsl::Rsa));
-    serverConfig.setAllowedNextProtocols({ QSslConfiguration::ALPNProtocolHTTP2 });
-    sslserver->setSslConfiguration(serverConfig);
-    QVERIFY2(sslserver->listen(QHostAddress::LocalHost), "HTTPS server listen failed");
-    QVERIFY2(server.bind(sslserver.get()), "HTTPS server bind failed");
-    sslserver.release();
+    bindHttp2Server(server);
+    if (QTest::currentTestFailed())
+        return;
 
     QHttpServerConfiguration config;
     // 192.0.2.0/24 is TEST-NET-1 (RFC 5737), the test client never connects from it.
@@ -2052,15 +2037,9 @@ void tst_QAbstractHttpServer::http2ConnectionErrorClosesConnection()
         }
     } server;
 
-    auto sslserver = std::make_unique<QSslServer>();
-    QSslConfiguration serverConfig = QSslConfiguration::defaultConfiguration();
-    serverConfig.setLocalCertificate(QSslCertificate(g_certificate));
-    serverConfig.setPrivateKey(QSslKey(g_privateKey, QSsl::Rsa));
-    serverConfig.setAllowedNextProtocols({ QSslConfiguration::ALPNProtocolHTTP2 });
-    sslserver->setSslConfiguration(serverConfig);
-    QVERIFY2(sslserver->listen(QHostAddress::LocalHost), "HTTPS server listen failed");
-    QVERIFY2(server.bind(sslserver.get()), "HTTPS server bind failed");
-    sslserver.release();
+    bindHttp2Server(server);
+    if (QTest::currentTestFailed())
+        return;
 
     // Make sure it is the connection error that closes the connection,
     // not the keep-alive timeout.
