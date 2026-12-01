@@ -141,6 +141,57 @@ using namespace std::chrono_literals;
 
 namespace {
 
+// Records the body of each request and accepts it without responding.
+struct RecordingServer : QAbstractHttpServer
+{
+    QByteArrayList bodies;
+
+    bool handleRequest(const QHttpServerRequest &request, QHttpServerResponder &responder) override
+    {
+        bodies.append(request.body());
+        auto _responder = std::move(responder);
+        return true;
+    }
+
+    void missingHandler(const QHttpServerRequest &, QHttpServerResponder &) override { }
+};
+
+void connectHttp1(QAbstractHttpServer &server, QTcpSocket &client)
+{
+    auto tcpServer = std::make_unique<QTcpServer>();
+    QVERIFY(tcpServer->listen());
+    QVERIFY(server.bind(tcpServer.get()));
+    const quint16 port = tcpServer.release()->serverPort(); // owned by server now
+
+    client.connectToHost(QHostAddress::LocalHost, port);
+    QVERIFY(client.waitForConnected());
+}
+
+// Sends the parts one at a time. Before sending the next part, waits until the
+// server has read the previous one, so the parser sees the data split across reads.
+void sendInParts(QAbstractHttpServer &server, QTcpSocket &client, const QByteArrayList &parts)
+{
+    QObject context; // disconnects the read counter when this function returns
+    int serverReads = 0;
+    if (parts.size() > 1) {
+        // The server-side socket is owned by the connection handler, a child of the server.
+        QTcpSocket *serverSocket = nullptr;
+        QTRY_VERIFY((serverSocket = server.findChild<QTcpSocket *>()));
+
+        // Queued, so it runs after the handler has parsed what arrived.
+        QObject::connect(serverSocket, &QIODevice::readyRead, &context,
+                         [&serverReads] { ++serverReads; }, Qt::QueuedConnection);
+    }
+
+    for (qsizetype i = 0; i < parts.size(); ++i) {
+        const int readsBefore = serverReads;
+        client.write(parts.at(i));
+        QVERIFY(client.waitForBytesWritten());
+        if (i + 1 < parts.size())
+            QTRY_VERIFY(serverReads > readsBefore);
+    }
+}
+
 #if QT_CONFIG(ssl)
 // Binds a new TLS server, offering HTTP/2 through ALPN, to server.
 void bindHttp2Server(QAbstractHttpServer &server)
@@ -1117,10 +1168,6 @@ void tst_QAbstractHttpServer::keepAliveTimeout()
         }
     } server;
 
-    QTcpServer tcpServer;
-    tcpServer.listen();
-    server.bind(&tcpServer);
-
     QHttpServerConfiguration config;
     config.setKeepAliveTimeout(2s);
     server.setConfiguration(config);
@@ -1128,8 +1175,9 @@ void tst_QAbstractHttpServer::keepAliveTimeout()
     // Test HTTP/1 connection
 
     QTcpSocket client;
-    client.connectToHost(QHostAddress::LocalHost, tcpServer.serverPort());
-    QVERIFY(client.waitForConnected());
+    connectHttp1(server, client);
+    if (QTest::currentTestFailed())
+        return;
 
     client.write("GET / HTTP/1.1\r\nConnection: keep-alive\r\n\r\n");
     client.waitForBytesWritten();
@@ -1630,52 +1678,22 @@ void tst_QAbstractHttpServer::sizeLimitsAcrossReads()
     QFETCH(QByteArrayList, parts);
     QFETCH(int, rejectedWith);
 
-    struct HttpServer : QAbstractHttpServer
-    {
-        bool handleRequestCalled = false;
-        bool handleRequest(const QHttpServerRequest &, QHttpServerResponder &responder) override
-        {
-            handleRequestCalled = true;
-            auto _responder = std::move(responder);
-            return true;
-        }
-        void missingHandler(const QHttpServerRequest &, QHttpServerResponder &) override { }
-    } server;
-
-    QTcpServer tcpServer;
-    QVERIFY(tcpServer.listen());
-    server.bind(&tcpServer);
-
+    RecordingServer server;
     QHttpServerConfiguration config;
     config.setMaximumUrlSize(1024);
     config.setMaximumTotalHeaderSize(1024);
     server.setConfiguration(config);
 
     QTcpSocket client;
-    client.connectToHost(QHostAddress::LocalHost, tcpServer.serverPort());
-    QVERIFY(client.waitForConnected());
-
-    // The server-side socket is owned by the connection handler, a child of the server.
-    QTcpSocket *serverSocket = nullptr;
-    QTRY_VERIFY((serverSocket = server.findChild<QTcpSocket *>()));
-
-    // Queued, so it runs after the handler has parsed what arrived.
-    int serverReads = 0;
-    QObject::connect(serverSocket, &QIODevice::readyRead, serverSocket,
-                     [&serverReads] { ++serverReads; }, Qt::QueuedConnection);
-
-    // Send each part separately and wait until the server has read it before
-    // sending the next, so that the limits are checked across reads.
-    for (qsizetype i = 0; i < parts.size(); ++i) {
-        const int readsBefore = serverReads;
-        client.write(parts.at(i));
-        QVERIFY(client.waitForBytesWritten());
-        if (i + 1 < parts.size())
-            QTRY_VERIFY(serverReads > readsBefore);
-    }
+    connectHttp1(server, client);
+    if (QTest::currentTestFailed())
+        return;
+    sendInParts(server, client, parts);
+    if (QTest::currentTestFailed())
+        return;
 
     if (!rejectedWith) {
-        QTRY_VERIFY(server.handleRequestCalled);
+        QTRY_VERIFY(!server.bodies.isEmpty());
         return;
     }
 
@@ -1683,7 +1701,7 @@ void tst_QAbstractHttpServer::sizeLimitsAcrossReads()
     const QByteArray response = client.readAll();
     const QByteArray expected = "HTTP/1.1 " + QByteArray::number(rejectedWith);
     QVERIFY2(response.startsWith(expected), response.constData());
-    QVERIFY(!server.handleRequestCalled);
+    QVERIFY(server.bodies.isEmpty());
 }
 
 void tst_QAbstractHttpServer::http2InvalidContentLength()
@@ -1692,19 +1710,7 @@ void tst_QAbstractHttpServer::http2InvalidContentLength()
     if (!hasServerAlpn)
         QSKIP("Server-side ALPN is unsupported, skipping test");
 
-    struct HttpServer : QAbstractHttpServer
-    {
-        bool handleRequestCalled = false;
-        bool handleRequest(const QHttpServerRequest &, QHttpServerResponder &responder) override
-        {
-            handleRequestCalled = true;
-            auto _responder = std::move(responder);
-            return true;
-        }
-
-        void missingHandler(const QHttpServerRequest &, QHttpServerResponder &) override { }
-    } server;
-
+    RecordingServer server;
     bindHttp2Server(server);
     if (QTest::currentTestFailed())
         return;
@@ -1723,7 +1729,7 @@ void tst_QAbstractHttpServer::http2InvalidContentLength()
 
     QTRY_VERIFY(client.stream->wasResetbyPeer());
     QCOMPARE(client.stream->RST_STREAMCodeReceived(), quint32(Http2::PROTOCOL_ERROR));
-    QVERIFY(!server.handleRequestCalled);
+    QVERIFY(server.bodies.isEmpty());
 #else
     QSKIP("TLS/SSL is not available, skipping test");
 #endif // QT_CONFIG(ssl)
@@ -1756,55 +1762,25 @@ void tst_QAbstractHttpServer::chunkTerminator()
     QFETCH(QByteArrayList, parts);
     QFETCH(bool, accepted);
 
-    struct HttpServer : QAbstractHttpServer
-    {
-        bool handleRequestCalled = false;
-        QByteArray body;
-        bool handleRequest(const QHttpServerRequest &request,
-                           QHttpServerResponder &responder) override
-        {
-            handleRequestCalled = true;
-            body = request.body();
-            auto _responder = std::move(responder);
-            return true;
-        }
-
-        void missingHandler(const QHttpServerRequest &, QHttpServerResponder &) override { }
-    } server;
-
-    QTcpServer tcpServer;
-    QVERIFY(tcpServer.listen());
-    server.bind(&tcpServer);
-
+    RecordingServer server;
     QTcpSocket client;
-    client.connectToHost(QHostAddress::LocalHost, tcpServer.serverPort());
-    QVERIFY(client.waitForConnected());
-
-    QTcpSocket *serverSocket = nullptr;
-    QTRY_VERIFY((serverSocket = server.findChild<QTcpSocket *>()));
-
-    int serverReads = 0;
-    QObject::connect(serverSocket, &QIODevice::readyRead, serverSocket,
-                     [&serverReads] { ++serverReads; }, Qt::QueuedConnection);
-
-    for (qsizetype i = 0; i < parts.size(); ++i) {
-        const int readsBefore = serverReads;
-        client.write(parts.at(i));
-        QVERIFY(client.waitForBytesWritten());
-        if (i + 1 < parts.size())
-            QTRY_VERIFY(serverReads > readsBefore);
-    }
+    connectHttp1(server, client);
+    if (QTest::currentTestFailed())
+        return;
+    sendInParts(server, client, parts);
+    if (QTest::currentTestFailed())
+        return;
 
     if (accepted) {
-        QTRY_VERIFY(server.handleRequestCalled);
-        QCOMPARE(server.body, "hello");
+        QTRY_COMPARE(server.bodies.size(), 1);
+        QCOMPARE(server.bodies.constFirst(), "hello");
         return;
     }
 
     QTRY_COMPARE(client.state(), QAbstractSocket::UnconnectedState);
     const QByteArray response = client.readAll();
     QVERIFY2(response.startsWith("HTTP/1.1 400"), response.constData());
-    QVERIFY(!server.handleRequestCalled);
+    QVERIFY(server.bodies.isEmpty());
 }
 
 void tst_QAbstractHttpServer::chunkedTrailers_data()
@@ -1827,46 +1803,14 @@ void tst_QAbstractHttpServer::chunkedTrailers()
 {
     QFETCH(QByteArrayList, parts);
 
-    struct HttpServer : QAbstractHttpServer
-    {
-        QList<QByteArray> bodies;
-        bool handleRequest(const QHttpServerRequest &request,
-                           QHttpServerResponder &responder) override
-        {
-            bodies.append(request.body());
-            auto _responder = std::move(responder);
-            return true;
-        }
-
-        void missingHandler(const QHttpServerRequest &, QHttpServerResponder &) override { }
-    } server;
-
-    QTcpServer tcpServer;
-    QVERIFY(tcpServer.listen());
-    server.bind(&tcpServer);
-
+    RecordingServer server;
     QTcpSocket client;
-    client.connectToHost(QHostAddress::LocalHost, tcpServer.serverPort());
-    QVERIFY(client.waitForConnected());
-
-    // The server-side socket is owned by the connection handler, a child of the server.
-    QTcpSocket *serverSocket = nullptr;
-    QTRY_VERIFY((serverSocket = server.findChild<QTcpSocket *>()));
-
-    // Queued, so it runs after the handler has parsed what arrived.
-    int serverReads = 0;
-    QObject::connect(serverSocket, &QIODevice::readyRead, serverSocket,
-                     [&serverReads] { ++serverReads; }, Qt::QueuedConnection);
-
-    // Send each part separately and wait until the server has read it before
-    // sending the next, so that the parser sees the data split across reads.
-    for (qsizetype i = 0; i < parts.size(); ++i) {
-        const int readsBefore = serverReads;
-        client.write(parts.at(i));
-        QVERIFY(client.waitForBytesWritten());
-        if (i + 1 < parts.size())
-            QTRY_VERIFY(serverReads > readsBefore);
-    }
+    connectHttp1(server, client);
+    if (QTest::currentTestFailed())
+        return;
+    sendInParts(server, client, parts);
+    if (QTest::currentTestFailed())
+        return;
 
     QTRY_COMPARE(server.bodies.size(), 1);
     QCOMPARE(server.bodies.constFirst(), "hello");
