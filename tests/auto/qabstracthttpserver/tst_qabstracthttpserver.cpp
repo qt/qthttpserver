@@ -1342,39 +1342,11 @@ void tst_QAbstractHttpServer::contentLengthOverflow()
 {
     QFETCH(QByteArray, contentLength);
 
-    struct HttpServer : QAbstractHttpServer
-    {
-        bool handleRequestCalled = false;
-        bool handleRequest(const QHttpServerRequest &, QHttpServerResponder &responder) override
-        {
-            handleRequestCalled = true;
-            auto _responder = std::move(responder);
-            return true;
-        }
-
-        void missingHandler(const QHttpServerRequest &, QHttpServerResponder &) override { }
-    } server;
-
-    QTcpServer tcpServer;
-    QVERIFY(tcpServer.listen());
-    server.bind(&tcpServer);
-
-    QTcpSocket client;
-    client.connectToHost(QHostAddress::LocalHost, tcpServer.serverPort());
-    QVERIFY(client.waitForConnected());
-
-    QByteArray request = "POST / HTTP/1.1\r\n"
-                         "Host: localhost\r\n"
-                         "Content-Length:" + contentLength + "\r\n"
-                         "\r\n";
-    client.write(request);
-    QVERIFY(client.waitForBytesWritten());
-
-    // waitForDisconnected() would only wait on the client socket and time out
-    QTRY_COMPARE(client.state(), QAbstractSocket::UnconnectedState);
-    const QByteArray response = client.readAll();
-    QVERIFY2(response.startsWith("HTTP/1.1 400"), response.constData());
-    QVERIFY(!server.handleRequestCalled);
+    verifyRejected({ "POST / HTTP/1.1\r\n"
+                     "Host: localhost\r\n"
+                     "Content-Length:" + contentLength + "\r\n"
+                     "\r\n" },
+                   400);
 }
 
 void tst_QAbstractHttpServer::invalidTransferEncoding_data()
@@ -1397,40 +1369,11 @@ void tst_QAbstractHttpServer::invalidTransferEncoding()
     QFETCH(QByteArray, transferEncoding);
     QFETCH(int, statusCode);
 
-    struct HttpServer : QAbstractHttpServer
-    {
-        bool handleRequestCalled = false;
-        bool handleRequest(const QHttpServerRequest &, QHttpServerResponder &responder) override
-        {
-            handleRequestCalled = true;
-            auto _responder = std::move(responder);
-            return true;
-        }
-
-        void missingHandler(const QHttpServerRequest &, QHttpServerResponder &) override { }
-    } server;
-
-    QTcpServer tcpServer;
-    QVERIFY(tcpServer.listen());
-    server.bind(&tcpServer);
-
-    QTcpSocket client;
-    client.connectToHost(QHostAddress::LocalHost, tcpServer.serverPort());
-    QVERIFY(client.waitForConnected());
-
-    const QByteArray request = "POST / HTTP/1.1\r\n"
-                               "Host: localhost\r\n"
-                               "Transfer-Encoding: " + transferEncoding + "\r\n"
-                               "\r\n";
-    client.write(request);
-    QVERIFY(client.waitForBytesWritten());
-
-    // waitForDisconnected() would only wait on the client socket and time out
-    QTRY_COMPARE(client.state(), QAbstractSocket::UnconnectedState);
-    const QByteArray response = client.readAll();
-    const QByteArray expected = "HTTP/1.1 " + QByteArray::number(statusCode);
-    QVERIFY2(response.startsWith(expected), response.constData());
-    QVERIFY(!server.handleRequestCalled);
+    verifyRejected({ "POST / HTTP/1.1\r\n"
+                     "Host: localhost\r\n"
+                     "Transfer-Encoding: " + transferEncoding + "\r\n"
+                     "\r\n" },
+                   statusCode);
 }
 
 void tst_QAbstractHttpServer::multipleContentLength_data()
@@ -1450,38 +1393,11 @@ void tst_QAbstractHttpServer::multipleContentLength()
 {
     QFETCH(QByteArray, contentLengthHeaders);
 
-    struct HttpServer : QAbstractHttpServer
-    {
-        bool handleRequestCalled = false;
-        bool handleRequest(const QHttpServerRequest &, QHttpServerResponder &responder) override
-        {
-            handleRequestCalled = true;
-            auto _responder = std::move(responder);
-            return true;
-        }
-        void missingHandler(const QHttpServerRequest &, QHttpServerResponder &) override { }
-    } server;
-
-    QTcpServer tcpServer;
-    QVERIFY(tcpServer.listen());
-    server.bind(&tcpServer);
-
-    QTcpSocket client;
-    client.connectToHost(QHostAddress::LocalHost, tcpServer.serverPort());
-    QVERIFY(client.waitForConnected());
-
-    const QByteArray request = "POST / HTTP/1.1\r\n"
-                               "Host: localhost\r\n"
-                               + contentLengthHeaders +
-                               "\r\n";
-    client.write(request);
-    QVERIFY(client.waitForBytesWritten());
-
-    // waitForDisconnected() would only wait on the client socket and time out
-    QTRY_COMPARE(client.state(), QAbstractSocket::UnconnectedState);
-    const QByteArray response = client.readAll();
-    QVERIFY2(response.startsWith("HTTP/1.1 400"), response.constData());
-    QVERIFY(!server.handleRequestCalled);
+    verifyRejected({ "POST / HTTP/1.1\r\n"
+                     "Host: localhost\r\n"
+                     + contentLengthHeaders +
+                     "\r\n" },
+                   400);
 }
 
 void tst_QAbstractHttpServer::contentLengthAndTransferEncoding_data()
@@ -1497,79 +1413,25 @@ void tst_QAbstractHttpServer::contentLengthAndTransferEncoding()
 {
     QFETCH(QByteArray, headers);
 
-    struct HttpServer : QAbstractHttpServer
-    {
-        bool handleRequestCalled = false;
-        bool handleRequest(const QHttpServerRequest &, QHttpServerResponder &responder) override
-        {
-            handleRequestCalled = true;
-            auto _responder = std::move(responder);
-            return true;
-        }
-        void missingHandler(const QHttpServerRequest &, QHttpServerResponder &) override { }
-    } server;
-
-    QTcpServer tcpServer;
-    QVERIFY(tcpServer.listen());
-    server.bind(&tcpServer);
-
-    QTcpSocket client;
-    client.connectToHost(QHostAddress::LocalHost, tcpServer.serverPort());
-    QVERIFY(client.waitForConnected());
-
-    const QByteArray request = "POST / HTTP/1.1\r\n"
-                               "Host: localhost\r\n"
-                               + headers +
-                               "\r\n";
-    client.write(request);
-    QVERIFY(client.waitForBytesWritten());
-
-    // waitForDisconnected() would only wait on the client socket and time out
-    QTRY_COMPARE(client.state(), QAbstractSocket::UnconnectedState);
-    const QByteArray response = client.readAll();
-    QVERIFY2(response.startsWith("HTTP/1.1 400"), response.constData());
-    QVERIFY(!server.handleRequestCalled);
+    verifyRejected({ "POST / HTTP/1.1\r\n"
+                     "Host: localhost\r\n"
+                     + headers +
+                     "\r\n" },
+                   400);
 }
 
 void tst_QAbstractHttpServer::totalHeaderSizeLimit()
 {
-    struct HttpServer : QAbstractHttpServer
-    {
-        bool handleRequestCalled = false;
-        bool handleRequest(const QHttpServerRequest &, QHttpServerResponder &responder) override
-        {
-            handleRequestCalled = true;
-            auto _responder = std::move(responder);
-            return true;
-        }
-        void missingHandler(const QHttpServerRequest &, QHttpServerResponder &) override { }
-    } server;
-
-    QTcpServer tcpServer;
-    QVERIFY(tcpServer.listen());
-    server.bind(&tcpServer);
-
     // Lower the total-header limit; each field stays well under the per-field
     // limit, so only the *total* triggers rejection.
     QHttpServerConfiguration config;
     config.setMaximumTotalHeaderSize(1024);
-    server.setConfiguration(config);
-
-    QTcpSocket client;
-    client.connectToHost(QHostAddress::LocalHost, tcpServer.serverPort());
-    QVERIFY(client.waitForConnected());
 
     QByteArray request = "GET / HTTP/1.1\r\nHost: localhost\r\n";
     for (int i = 0; i < 100; ++i) // ~100 small fields -> a few KB total, > 1 KB
         request += "X-Custom-Header-" + QByteArray::number(i) + ": value\r\n";
     request += "\r\n";
-    client.write(request);
-    QVERIFY(client.waitForBytesWritten());
-
-    QTRY_COMPARE(client.state(), QAbstractSocket::UnconnectedState);
-    const QByteArray response = client.readAll();
-    QVERIFY2(response.startsWith("HTTP/1.1 431"), response.constData());
-    QVERIFY(!server.handleRequestCalled);
+    verifyRejected({ request }, 431, config);
 }
 
 void tst_QAbstractHttpServer::sizeLimitsAcrossReads_data()
