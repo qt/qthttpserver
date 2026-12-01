@@ -141,6 +141,12 @@ using namespace std::chrono_literals;
 
 namespace {
 
+// The header of a POST request with a chunked body, ready for the first chunk.
+constexpr char g_chunkedPostHeader[] = "POST / HTTP/1.1\r\n"
+                                       "Host: localhost\r\n"
+                                       "Transfer-Encoding: chunked\r\n"
+                                       "\r\n";
+
 // Records the body of each request and accepts it without responding.
 struct RecordingServer : QAbstractHttpServer
 {
@@ -190,6 +196,50 @@ void sendInParts(QAbstractHttpServer &server, QTcpSocket &client, const QByteArr
         if (i + 1 < parts.size())
             QTRY_VERIFY(serverReads > readsBefore);
     }
+}
+
+// Sends the request in parts to a new server, and checks that the server responds with
+// statusCode and closes the connection without passing the request on to handleRequest().
+void verifyRejected(const QByteArrayList &parts, int statusCode,
+                    const std::optional<QHttpServerConfiguration> &config = std::nullopt)
+{
+    RecordingServer server;
+    if (config)
+        server.setConfiguration(*config);
+    QTcpSocket client;
+    connectHttp1(server, client);
+    if (QTest::currentTestFailed())
+        return;
+    sendInParts(server, client, parts);
+    if (QTest::currentTestFailed())
+        return;
+
+    // waitForDisconnected() would only wait on the client socket and time out
+    QTRY_COMPARE(client.state(), QAbstractSocket::UnconnectedState);
+    const QByteArray response = client.readAll();
+    const QByteArray expected = "HTTP/1.1 " + QByteArray::number(statusCode);
+    QVERIFY2(response.startsWith(expected), response.constData());
+    QVERIFY(server.bodies.isEmpty());
+}
+
+// Like verifyRejected(), but checks that the request is passed on to
+// handleRequest() with the expected body.
+void verifyAccepted(const QByteArrayList &parts, const QByteArray &expectedBody,
+                    const std::optional<QHttpServerConfiguration> &config = std::nullopt)
+{
+    RecordingServer server;
+    if (config)
+        server.setConfiguration(*config);
+    QTcpSocket client;
+    connectHttp1(server, client);
+    if (QTest::currentTestFailed())
+        return;
+    sendInParts(server, client, parts);
+    if (QTest::currentTestFailed())
+        return;
+
+    QTRY_COMPARE(server.bodies.size(), 1);
+    QCOMPARE(server.bodies.constFirst(), expectedBody);
 }
 
 #if QT_CONFIG(ssl)
@@ -1221,86 +1271,25 @@ void tst_QAbstractHttpServer::keepAliveTimeout()
 
 void tst_QAbstractHttpServer::chunkedRequest()
 {
-    struct HttpServer : QAbstractHttpServer
-    {
-        QByteArray body;
-        bool handleRequest(const QHttpServerRequest &request,
-                           QHttpServerResponder &responder) override
-        {
-            body = request.body();
-            auto _responder = std::move(responder);
-            return true;
-        }
-
-        void missingHandler(const QHttpServerRequest &, QHttpServerResponder &) override { }
-    } server;
-
-    QTcpServer tcpServer;
-    QVERIFY(tcpServer.listen());
-    server.bind(&tcpServer);
-
-    QTcpSocket client;
-    client.connectToHost(QHostAddress::LocalHost, tcpServer.serverPort());
-    QVERIFY(client.waitForConnected());
-
-    // A well-formed chunked request body must be decoded and delivered.
-    client.write("POST / HTTP/1.1\r\n"
-                 "Host: localhost\r\n"
-                 "Transfer-Encoding: chunked\r\n"
-                 "\r\n"
-                 "5\r\nHello\r\n"
-                 "6\r\n World\r\n"
-                 "0\r\n\r\n");
-    QVERIFY(client.waitForBytesWritten());
-
-    QTRY_COMPARE(server.body, QByteArray("Hello World"));
+    verifyAccepted({ QByteArray(g_chunkedPostHeader) + "5\r\nHello\r\n"
+                                                       "6\r\n World\r\n"
+                                                       "0\r\n\r\n" },
+                   "Hello World");
 }
 
 void tst_QAbstractHttpServer::chunkedSizeLineTooLong()
 {
-    struct HttpServer : QAbstractHttpServer
-    {
-        bool handleRequestCalled = false;
-        bool handleRequest(const QHttpServerRequest &, QHttpServerResponder &responder) override
-        {
-            handleRequestCalled = true;
-            auto _responder = std::move(responder);
-            return true;
-        }
-
-        void missingHandler(const QHttpServerRequest &, QHttpServerResponder &) override { }
-    } server;
-
-    QTcpServer tcpServer;
-    QVERIFY(tcpServer.listen());
-    server.bind(&tcpServer);
-
     // Lower the per-field limit (default 48 KiB) so a few hundred bytes trip the
     // size-line cap
     QHttpServerConfiguration config;
     config.setMaximumHeaderFieldSize(256);
-    server.setConfiguration(config);
-
-    QTcpSocket client;
-    client.connectToHost(QHostAddress::LocalHost, tcpServer.serverPort());
-    QVERIFY(client.waitForConnected());
 
     // Send a chunk-size line that never terminates: a run of digits with no CRLF.
     // This is not a valid chunk. The parser must bound the size-line buffer,
     // reply 400, and close.
-    QByteArray request = "POST / HTTP/1.1\r\n"
-                         "Host: localhost\r\n"
-                         "Transfer-Encoding: chunked\r\n"
-                         "\r\n";
+    QByteArray request = g_chunkedPostHeader;
     request += QByteArray(512, '0'); // exceeds the 256-byte size-line cap, no CRLF
-    client.write(request);
-    QVERIFY(client.waitForBytesWritten());
-
-    // waitForDisconnected() would only wait on the client socket and time out
-    QTRY_COMPARE(client.state(), QAbstractSocket::UnconnectedState);
-    const QByteArray response = client.readAll();
-    QVERIFY2(response.startsWith("HTTP/1.1 400"), response.constData());
-    QVERIFY(!server.handleRequestCalled);
+    verifyRejected({ request }, 400, config);
 }
 
 void tst_QAbstractHttpServer::chunkedInvalidSize_data()
@@ -1319,87 +1308,23 @@ void tst_QAbstractHttpServer::chunkedInvalidSize()
 {
     QFETCH(QByteArray, chunkSizeLine);
 
-    struct HttpServer : QAbstractHttpServer
-    {
-        bool handleRequestCalled = false;
-        bool handleRequest(const QHttpServerRequest &, QHttpServerResponder &responder) override
-        {
-            handleRequestCalled = true;
-            auto _responder = std::move(responder);
-            return true;
-        }
-
-        void missingHandler(const QHttpServerRequest &, QHttpServerResponder &) override { }
-    } server;
-
-    QTcpServer tcpServer;
-    QVERIFY(tcpServer.listen());
-    server.bind(&tcpServer);
-
-    QTcpSocket client;
-    client.connectToHost(QHostAddress::LocalHost, tcpServer.serverPort());
-    QVERIFY(client.waitForConnected());
-
     // A malformed or out-of-range chunk size must be rejected with 400 and the
     // connection closed.
-    QByteArray request = "POST / HTTP/1.1\r\n"
-                         "Host: localhost\r\n"
-                         "Transfer-Encoding: chunked\r\n"
-                         "\r\n";
-    request += chunkSizeLine + "\r\n";
-    client.write(request);
-    QVERIFY(client.waitForBytesWritten());
-
-    // waitForDisconnected() would only wait on the client socket and time out
-    QTRY_COMPARE(client.state(), QAbstractSocket::UnconnectedState);
-    const QByteArray response = client.readAll();
-    QVERIFY2(response.startsWith("HTTP/1.1 400"), response.constData());
-    QVERIFY(!server.handleRequestCalled);
+    verifyRejected({ QByteArray(g_chunkedPostHeader) + chunkSizeLine + "\r\n" }, 400);
 }
 
 void tst_QAbstractHttpServer::chunkedBodySizeOverflow()
 {
-    struct HttpServer : QAbstractHttpServer
-    {
-        bool handleRequestCalled = false;
-        bool handleRequest(const QHttpServerRequest &, QHttpServerResponder &responder) override
-        {
-            handleRequestCalled = true;
-            auto _responder = std::move(responder);
-            return true;
-        }
-
-        void missingHandler(const QHttpServerRequest &, QHttpServerResponder &) override { }
-    } server;
-
-    QTcpServer tcpServer;
-    QVERIFY(tcpServer.listen());
-    server.bind(&tcpServer);
-
-    QTcpSocket client;
-    client.connectToHost(QHostAddress::LocalHost, tcpServer.serverPort());
-    QVERIFY(client.waitForConnected());
-
     // First chunk carries 64 bytes so the running total exceeds the small gap
     // between QByteArray::maxSize() and the qsizetype maximum. The second chunk
     // then announces QByteArray::maxSize() (the largest size that passes per-chunk
     // validation) so the cumulative total (64 + maxSize) overflows the sum. The
     // parser must catch that and reply 413 rather than let it wrap past the limit.
     const QByteArray maxSizeChunk = QByteArray::number(QByteArray::maxSize(), 16);
-    QByteArray request = "POST / HTTP/1.1\r\n"
-                         "Host: localhost\r\n"
-                         "Transfer-Encoding: chunked\r\n"
-                         "\r\n";
+    QByteArray request = g_chunkedPostHeader;
     request += "40\r\n" + QByteArray(64, 'X') + "\r\n"; // 0x40 = 64-byte first chunk
     request += maxSizeChunk + "\r\n";                   // == QByteArray::maxSize()
-    client.write(request);
-    QVERIFY(client.waitForBytesWritten());
-
-    // waitForDisconnected() would only wait on the client socket and time out
-    QTRY_COMPARE(client.state(), QAbstractSocket::UnconnectedState);
-    const QByteArray response = client.readAll();
-    QVERIFY2(response.startsWith("HTTP/1.1 413"), response.constData());
-    QVERIFY(!server.handleRequestCalled);
+    verifyRejected({ request }, 413);
 }
 
 void tst_QAbstractHttpServer::contentLengthOverflow_data()
@@ -1678,30 +1603,14 @@ void tst_QAbstractHttpServer::sizeLimitsAcrossReads()
     QFETCH(QByteArrayList, parts);
     QFETCH(int, rejectedWith);
 
-    RecordingServer server;
     QHttpServerConfiguration config;
     config.setMaximumUrlSize(1024);
     config.setMaximumTotalHeaderSize(1024);
-    server.setConfiguration(config);
 
-    QTcpSocket client;
-    connectHttp1(server, client);
-    if (QTest::currentTestFailed())
-        return;
-    sendInParts(server, client, parts);
-    if (QTest::currentTestFailed())
-        return;
-
-    if (!rejectedWith) {
-        QTRY_VERIFY(!server.bodies.isEmpty());
-        return;
-    }
-
-    QTRY_COMPARE(client.state(), QAbstractSocket::UnconnectedState);
-    const QByteArray response = client.readAll();
-    const QByteArray expected = "HTTP/1.1 " + QByteArray::number(rejectedWith);
-    QVERIFY2(response.startsWith(expected), response.constData());
-    QVERIFY(server.bodies.isEmpty());
+    if (rejectedWith)
+        verifyRejected(parts, rejectedWith, config);
+    else
+        verifyAccepted(parts, QByteArray(), config);
 }
 
 void tst_QAbstractHttpServer::http2InvalidContentLength()
@@ -1740,8 +1649,7 @@ void tst_QAbstractHttpServer::chunkTerminator_data()
     QTest::addColumn<QByteArrayList>("parts");
     QTest::addColumn<bool>("accepted");
 
-    const QByteArray head = "POST / HTTP/1.1\r\nHost: localhost\r\n"
-                            "Transfer-Encoding: chunked\r\n\r\n";
+    const QByteArray head = g_chunkedPostHeader;
 
     QTest::addRow("crlf") << QByteArrayList{ head + "5\r\nhello\r\n0\r\n\r\n" } << true;
     QTest::addRow("bare-lf") << QByteArrayList{ head + "5\r\nhello\n0\r\n\r\n" } << false;
@@ -1762,33 +1670,17 @@ void tst_QAbstractHttpServer::chunkTerminator()
     QFETCH(QByteArrayList, parts);
     QFETCH(bool, accepted);
 
-    RecordingServer server;
-    QTcpSocket client;
-    connectHttp1(server, client);
-    if (QTest::currentTestFailed())
-        return;
-    sendInParts(server, client, parts);
-    if (QTest::currentTestFailed())
-        return;
-
-    if (accepted) {
-        QTRY_COMPARE(server.bodies.size(), 1);
-        QCOMPARE(server.bodies.constFirst(), "hello");
-        return;
-    }
-
-    QTRY_COMPARE(client.state(), QAbstractSocket::UnconnectedState);
-    const QByteArray response = client.readAll();
-    QVERIFY2(response.startsWith("HTTP/1.1 400"), response.constData());
-    QVERIFY(server.bodies.isEmpty());
+    if (accepted)
+        verifyAccepted(parts, "hello");
+    else
+        verifyRejected(parts, 400);
 }
 
 void tst_QAbstractHttpServer::chunkedTrailers_data()
 {
     QTest::addColumn<QByteArrayList>("parts");
 
-    const QByteArray head = "POST / HTTP/1.1\r\nHost: localhost\r\n"
-                            "Transfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n";
+    const QByteArray head = QByteArray(g_chunkedPostHeader) + "5\r\nhello\r\n0\r\n";
 
     QTest::addRow("none") << QByteArrayList{ head + "\r\n" };
     QTest::addRow("one") << QByteArrayList{ head + "X-Trailer: a\r\n\r\n" };
@@ -1825,42 +1717,14 @@ void tst_QAbstractHttpServer::chunkedTrailers()
 
 void tst_QAbstractHttpServer::chunkedTrailersTooLarge()
 {
-    struct HttpServer : QAbstractHttpServer
-    {
-        bool handleRequestCalled = false;
-        bool handleRequest(const QHttpServerRequest &, QHttpServerResponder &responder) override
-        {
-            handleRequestCalled = true;
-            auto _responder = std::move(responder);
-            return true;
-        }
-
-        void missingHandler(const QHttpServerRequest &, QHttpServerResponder &) override { }
-    } server;
-
-    QTcpServer tcpServer;
-    QVERIFY(tcpServer.listen());
-    server.bind(&tcpServer);
-
     // The trailer section is bounded by the total header size limit.
     QHttpServerConfiguration config;
     config.setMaximumTotalHeaderSize(256);
-    server.setConfiguration(config);
 
-    QTcpSocket client;
-    client.connectToHost(QHostAddress::LocalHost, tcpServer.serverPort());
-    QVERIFY(client.waitForConnected());
-
-    QByteArray request = "POST / HTTP/1.1\r\nHost: localhost\r\n"
-                         "Transfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n";
+    QByteArray request = g_chunkedPostHeader;
+    request += "5\r\nhello\r\n0\r\n";
     request += "X-Trailer: " + QByteArray(512, 'a') + "\r\n\r\n";
-    client.write(request);
-    QVERIFY(client.waitForBytesWritten());
-
-    QTRY_COMPARE(client.state(), QAbstractSocket::UnconnectedState);
-    const QByteArray response = client.readAll();
-    QVERIFY2(response.startsWith("HTTP/1.1 431"), response.constData());
-    QVERIFY(!server.handleRequestCalled);
+    verifyRejected({ request }, 431, config);
 }
 
 void tst_QAbstractHttpServer::http2RequestFilterClosesConnection()
