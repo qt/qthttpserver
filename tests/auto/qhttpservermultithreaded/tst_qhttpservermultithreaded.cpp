@@ -907,17 +907,16 @@ void tst_QHttpServerMultithreaded::useSemaphores()
     QThreadPool clientThreadPool;
     clientThreadPool.setMaxThreadCount(NumberProcessed);
     QList<QFuture<QString>> futures(NumberProcessed);
-    std::atomic<qsizetype> startedThreads = 0;
     for (qsizetype i = 0; i < NumberProcessed; ++i) {
         futures[i] = QtConcurrent::run(&clientThreadPool, [&, i]() {
             LocalHttpClient client(serverType);
-            ++startedThreads;
             return client.get(u"/semroute/%1"_s.arg(i));
         });
     }
 
-    QTest::qWait(2000);
-    QTRY_COMPARE(startedThreads, NumberOfThreads);
+    auto releaseOnFailure = qScopeGuard([&] { routeSem.release(NumberProcessed); });
+    QTRY_COMPARE_WITH_TIMEOUT(readySem.available(), NumberProcessed, std::chrono::seconds(20));
+    releaseOnFailure.dismiss();
     readySem.acquire(NumberProcessed);
     routeSem.release(NumberProcessed);
 
