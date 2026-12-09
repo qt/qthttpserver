@@ -23,7 +23,8 @@ using namespace Qt::StringLiterals;
 /*!
     \internal
 */
-static const QHash<QMetaType, QString> defaultConverters = {
+using Converters = QHash<QMetaType, QString>;
+Q_GLOBAL_STATIC(Converters, defaultConverters, {
     { QMetaType::fromType<int>(), u"[+-]?\\d+"_s },
     { QMetaType::fromType<long>(), u"[+-]?\\d+"_s },
     { QMetaType::fromType<long long>(), u"[+-]?\\d+"_s },
@@ -43,7 +44,7 @@ static const QHash<QMetaType, QString> defaultConverters = {
     { QMetaType::fromType<QUrl>(), u".*"_s },
 
     { QMetaType::fromType<void>(), u""_s },
-};
+});
 
 /*!
     \class QHttpServerRouter
@@ -144,7 +145,7 @@ static const QHash<QMetaType, QString> defaultConverters = {
 */
 
 QHttpServerRouterPrivate::QHttpServerRouterPrivate(QAbstractHttpServer *server)
-    : converters(defaultConverters), server(server)
+    : converters(*defaultConverters), server(server)
 {}
 
 /*!
